@@ -28,8 +28,8 @@ remain manual until test credential provisioning is implemented. No password
 or passphrase appears in test files or commands. Do not copy private keys into
 the repository. Every command uses a new SSH session. No prompt-aware engine
 is assumed: the 2-second idle case intentionally verifies incomplete capture.
-The test helper interprets the existing diagnostic escape format only for
-these assertions; it is not our forthcoming Terminal Parser.
+The legacy live-test helper interprets the diagnostic escape format only for
+these assertions; the production Terminal Parser is available since v0.2.0.
 
 ## Allure reports
 Each scenario writes a unique Allure result JSON and, where available, a
@@ -134,3 +134,34 @@ and two sequential commands over one authenticated session. Nine Cucumber
 scenarios exercise CLI result metadata, partial output, exact payload line
 counts, timeout rejection and conservative session readiness.
 The existing diagnostics and all previous suites remain part of regression.
+
+## Vendor Drivers (0.6.0)
+
+```bash
+cargo test --test vendor_drivers
+cargo test --test mock_transport -- --nocapture
+cargo test --test cucumber -- --tags @vendor
+cargo test
+```
+
+Unit tests check the separate preparation plans, mode/width guards, error
+patterns and prompt grammar. Stateful vendor SSH integration fixtures record
+commands and track paging/width settings; tests cover ordering, one-shot
+preparation, blocked commands after rejection or timeout, validation before
+sending setup commands and shell no-op drivers. Ten Cucumber scenarios
+exercise actual CLI arguments and check both reported preparation and
+fixture state / commands sent. These mocks are not real NOS interoperability
+tests; verify against EOS/IOS/Junos/FRR/SONiC targets separately.
+
+## Zebra-RS real-device interoperability lab (manual, v0.6.0)
+
+The native Zebra-RS 26.12.4 CLI has been tested over real OpenSSH against the
+`network-cli` profile, independently of the embedded mock fixtures. See the
+[lab guide](../docs/zebra-rs-lab.md) for image creation, authentication, commands
+and observed results. The lab uses a loopback-only published SSH port 2222.
+
+This is manual integration evidence, not an additional passing Cucumber
+feature. A dedicated `zebra-rs` driver and opt-in live BDD scenarios are planned
+for v0.6.1. The default `cargo test` suite remains independent of this container.
+Automatic pagination and prompt mode transitions are deliberately not asserted
+as supported yet.

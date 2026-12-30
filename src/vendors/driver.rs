@@ -1,0 +1,159 @@
+//! Vendor-aware session preparation layered on the generic command engine.
+//! No automatic privilege escalation, configuration changes or pager replies.
+use crate::{
+    CommandOptions, CommandResult, CommandSession, CompletionMode, CompletionReason,
+    CliTransport, DiscoveryOptions, EchoPolicy, Prompt, PromptKind, SessionState,
+};
+use super::PromptProfile;
+use anyhow::{Result, ensure};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PreparationOptions {
+    pub disable_paging: bool,
+    /// Optional CLI width. SSH PTY dimensions are configured independently.
+    pub terminal_width: Option<u16>,
+}
+
+impl Default for PreparationOptions {
+    fn default() -> Self {
+        Self { disable_paging: true, terminal_width: Some(200) }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparationKind { DisablePaging, TerminalWidth }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparationStep {
+    pub kind: PreparationKind,
+    pub command: String,
+}
+
+impl PreparationStep {
+    pub fn new(kind: PreparationKind, command: impl Into<String>) -> Self {
+        Self { kind, command: command.into() }
+    }
+}
+
+/// A selected vendor, not an OS inferred from a prompt. Custom drivers may
+/// provide their own safe, session-local preparation commands.
+pub trait VendorDriver: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn prompt_profile(&self) -> &dyn PromptProfile;
+    fn preparation_plan(&self, kind: PromptKind, options: PreparationOptions) -> Result<Vec<PreparationStep>>;
+    /// Interpret known CLI error prefixes for the short preparation responses.
+    /// No match is not proof of success; actual setting read-back is separate.
+    fn preparation_error(&self, output: &str) -> Option<String>;
+}
+
+pub(crate) fn require_exec(kind: PromptKind) -> Result<()> {
+    ensure!(matches!(kind, PromptKind::NetworkUser | PromptKind::NetworkPrivileged),
+        "vendor preparation requires EXEC mode, not configuration mode");
+    Ok(())
+}
+
+pub(crate) fn known_error(output: &str, prefixes: &[&str]) -> Option<String> {
+    output.lines().find(|line| {
+        let line = line.trim_start().to_ascii_lowercase();
+        prefixes.iter().any(|prefix| line.starts_with(prefix))
+    }).map(str::to_owned)
+}
+
+pub(crate) fn network_error(output: &str) -> Option<String> {
+    known_error(output, &[
+        "% invalid", "% incomplete", "% ambiguous", "% unknown", "% unrecognized",
+        "% command", "% error", "% authorization", "% access denied", "% permission",
+        "error:", "permission denied", "authorization failed", "invalid input",
+    ])
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparationState { NotRequested, Prepared, Failed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreparationOutcome { Prepared, CommandFailed, DeviceRejected }
+
+pub struct PreparationRecord {
+    pub step: PreparationStep,
+    pub result: CommandResult,
+    pub device_error: Option<String>,
+}
+
+pub struct PreparationReport {
+    pub outcome: PreparationOutcome,
+    pub records: Vec<PreparationRecord>,
+}
+
+impl PreparationReport {
+    /// Success means framed/echo-verified responses without known rejection.
+    /// It does not imply a read-back of actual terminal settings.
+    pub fn accepted(&self) -> bool { self.outcome == PreparationOutcome::Prepared }
+}
+
+/// The application may execute unprepared sessions intentionally. Once
+/// preparation is requested, any failure (including cancellation) is sticky.
+pub struct VendorSession<'a> {
+    session: CommandSession<'a>,
+    driver: &'a dyn VendorDriver,
+    preparation: PreparationState,
+}
+
+impl<'a> VendorSession<'a> {
+    pub async fn discover(
+        transport: &'a mut CliTransport,
+        driver: &'a dyn VendorDriver,
+        options: DiscoveryOptions,
+    ) -> Result<Self> {
+        let session = CommandSession::discover(transport, driver.prompt_profile(), options).await?;
+        Ok(Self { session, driver, preparation: PreparationState::NotRequested })
+    }
+
+    pub fn vendor(&self) -> &'static str { self.driver.name() }
+    pub fn prompt(&self) -> &Prompt { self.session.prompt() }
+    pub fn preparation_state(&self) -> PreparationState { self.preparation }
+    pub fn state(&self) -> SessionState {
+        if self.preparation == PreparationState::Failed && self.session.state() == SessionState::Ready {
+            SessionState::NeedsResync
+        } else { self.session.state() }
+    }
+
+    /// Preparation always requires echo verification plus prompt and silence,
+    /// independent of the application's requested command completion policy.
+    /// Each step has its own absolute timeout, inherited from command options.
+    pub async fn prepare(&mut self, settings: PreparationOptions, mut options: CommandOptions) -> Result<PreparationReport> {
+        ensure!(self.preparation == PreparationState::NotRequested, "preparation already attempted");
+        ensure!(self.session.state() == SessionState::Ready, "session is not ready for preparation");
+        self.preparation = PreparationState::Failed;
+        options.mode = CompletionMode::Hybrid;
+        options.echo_policy = EchoPolicy::Required;
+        options.validate()?;
+        // Plan and validate every step before the first preparation write.
+        let plan = self.driver.preparation_plan(self.session.prompt().kind(), settings)?;
+        for step in &plan {
+            ensure!(!step.command.trim().is_empty() && step.command.len() <= 4096
+                && !step.command.chars().any(char::is_control), "invalid preparation command");
+        }
+        let mut records = Vec::new();
+        for step in plan {
+            let result = self.session.execute(&step.command, options).await?;
+            let device_error = self.driver.preparation_error(&result.output());
+            let framed = result.reason() == CompletionReason::PromptAndIdle
+                && result.session_state() == SessionState::Ready;
+            let rejected = device_error.is_some();
+            records.push(PreparationRecord { step, result, device_error });
+            if !framed || rejected {
+                return Ok(PreparationReport {
+                    outcome: if !framed { PreparationOutcome::CommandFailed } else { PreparationOutcome::DeviceRejected },
+                    records,
+                });
+            }
+        }
+        self.preparation = PreparationState::Prepared;
+        Ok(PreparationReport { outcome: PreparationOutcome::Prepared, records })
+    }
+
+    pub async fn execute(&mut self, command: &str, options: CommandOptions) -> Result<CommandResult> {
+        ensure!(self.preparation != PreparationState::Failed, "vendor preparation failed; reconnect before executing commands");
+        self.session.execute(command, options).await
+    }
+}

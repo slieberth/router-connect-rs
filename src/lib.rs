@@ -8,3 +8,5 @@ pub use engine::prompt::{DiscoveryOptions, DiscoveryResult, ProbeNewline, Prompt
     PromptTracker, prompt_candidate};
 pub use engine::echo::{EchoCapture, EchoLayout, EchoPolicy, EchoStatus, EchoWaitEnd};
 pub use engine::command::{CommandOptions, CommandResult, CommandSession, CompletionMode, CompletionReason, SessionState};
+pub use vendors::{VendorDriver, VendorSession, PreparationOptions, PreparationKind,
+    PreparationStep, PreparationState, PreparationOutcome, PreparationRecord, PreparationReport};

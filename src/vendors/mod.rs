@@ -2,6 +2,14 @@
 pub mod linux;
 pub mod network_cli;
 pub mod junos;
+pub mod driver;
+pub mod eos;
+pub mod ios;
+pub mod frr;
+pub mod sonic;
+
+pub use driver::{VendorDriver, VendorSession, PreparationOptions, PreparationKind,
+    PreparationStep, PreparationState, PreparationOutcome, PreparationRecord, PreparationReport};
 
 use crate::engine::prompt::PromptKind;
 

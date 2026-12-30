@@ -76,3 +76,44 @@ pub(super) fn response(command: &str, prompt: &str) -> Vec<Chunk> {
         _ => vec![chunk(0, format!("{command}\r\n% Unknown mock command\r\n{prompt} ").into_bytes())],
     }
 }
+
+/// Stateful vendor fixtures. These model the preparation contract, not the
+/// complete real vendor CLI. Only the matching vendor's commands change state.
+pub(super) fn vendor_response(
+    vendor: super::MockVendor, command: &str, prompt: &str,
+    paging_off: &mut bool, width: &mut Option<u16>,
+) -> Option<Vec<Chunk>> {
+    use super::MockVendor::*;
+    if command == "show vendor status" {
+        let paging = if matches!(vendor, Linux | Sonic) { "N/A" }
+            else if *paging_off { "OFF" } else { "ON" };
+        let width = width.map(|w| w.to_string()).unwrap_or_else(|| "PTY".into());
+        return Some(vec![chunk(0, format!("{command}\r\nPAGING={paging}\r\nWIDTH={width}\r\n{prompt} ").into_bytes())]);
+    }
+    if vendor == EosRejected && command == "terminal length 0" {
+        return Some(vec![chunk(0, format!("{command}\r\n% Invalid input detected\r\n{prompt} ").into_bytes())]);
+    }
+    if vendor == EosTimeout && command == "terminal length 0" {
+        return Some(vec![chunk(0, format!("{command}\r\nPARTIAL\r\n").into_bytes())]);
+    }
+    let accepted_paging = match vendor {
+        Eos | Ios => command == "terminal length 0",
+        Junos => command == "set cli screen-length 0",
+        Frr => command == "no terminal paginate",
+        _ => false,
+    };
+    if accepted_paging {
+        *paging_off = true;
+        return Some(vec![chunk(0, format!("{command}\r\nPagination disabled\r\n{prompt} ").into_bytes())]);
+    }
+    let requested_width = match vendor {
+        Ios => command.strip_prefix("terminal width "),
+        Junos => command.strip_prefix("set cli screen-width "),
+        _ => None,
+    };
+    if let Some(value) = requested_width.and_then(|s| s.parse::<u16>().ok()) {
+        *width = Some(value);
+        return Some(vec![chunk(0, format!("{command}\r\nTerminal width set\r\n{prompt} ").into_bytes())]);
+    }
+    None
+}

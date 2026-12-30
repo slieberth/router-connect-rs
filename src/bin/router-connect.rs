@@ -2,20 +2,29 @@ use anyhow::{Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use router_connect_rs::{AuthMethod, CliTransport, ConnectConfig, ReadEvent,
     DiscoveryOptions, ProbeNewline, PromptTracker, EchoCapture, EchoLayout, EchoPolicy, EchoWaitEnd,
-    CommandOptions, CommandSession, CompletionMode,
-    vendors::{PromptProfile, linux::LinuxPrompt, network_cli::NetworkCliPrompt, junos::JunosPrompt}};
+    CommandOptions, CompletionMode, VendorSession, VendorDriver, PreparationOptions,
+    vendors::{PromptProfile, linux::LinuxDriver, network_cli::GenericNetworkDriver,
+        junos::JunosDriver, eos::EosDriver, ios::IosDriver, frr::FrrDriver, sonic::SonicDriver}};
 use std::{path::PathBuf, time::Duration};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum PromptDriver { Linux, NetworkCli, Junos }
+enum PromptDriver { Linux, NetworkCli, Junos, Eos, Ios, Frr, Sonic }
 
 impl PromptDriver {
     fn profile(self) -> &'static dyn PromptProfile {
+        self.vendor().prompt_profile()
+    }
+
+    fn vendor(self) -> &'static dyn VendorDriver {
         match self {
-            Self::Linux => &LinuxPrompt,
-            Self::NetworkCli => &NetworkCliPrompt,
-            Self::Junos => &JunosPrompt,
+            Self::Linux => &LinuxDriver,
+            Self::NetworkCli => &GenericNetworkDriver,
+            Self::Junos => &JunosDriver,
+            Self::Eos => &EosDriver,
+            Self::Ios => &IosDriver,
+            Self::Frr => &FrrDriver,
+            Self::Sonic => &SonicDriver,
         }
     }
 }
@@ -76,6 +85,15 @@ struct Args {
     /// Execute a command with the selected prompt profile and completion policy.
     #[arg(long, value_enum, requires = "command", conflicts_with = "discover_prompt")]
     execute: Option<PromptDriver>,
+    /// Run explicitly selected vendor's session-local preparation before the command.
+    #[arg(long, requires = "execute")]
+    prepare: bool,
+    /// Do not issue paging-disable commands during preparation.
+    #[arg(long, requires = "prepare")]
+    skip_paging: bool,
+    /// Do not issue CLI-width commands during preparation (PTY width unchanged).
+    #[arg(long, requires = "prepare")]
+    skip_cli_width: bool,
     /// Command completion policy (default: hybrid).
     #[arg(long, value_enum, requires = "execute")]
     completion: Option<CompletionArg>,
@@ -207,6 +225,16 @@ async fn main() -> Result<()> {
         ..Default::default()
     };
     if args.execute.is_some() { command_options.validate()?; }
+    let preparation_options = if args.prepare {
+        ensure!(!matches!(args.execute, Some(PromptDriver::NetworkCli)),
+            "select an explicit vendor before session preparation");
+        Some(PreparationOptions {
+            disable_paging: !args.skip_paging,
+            terminal_width: if args.skip_cli_width { None } else {
+                Some(u16::try_from(args.columns).map_err(|_| anyhow::anyhow!("preparation width exceeds u16"))?)
+            },
+        })
+    } else { None };
     let auth = match args.key {
         Some(path) => AuthMethod::PrivateKey {
             path,
@@ -240,10 +268,26 @@ async fn main() -> Result<()> {
         }
 
         if let Some(driver) = args.execute {
-            let mut session = CommandSession::discover(&mut cli, driver.profile(), DiscoveryOptions {
+            let mut session = VendorSession::discover(&mut cli, driver.vendor(), DiscoveryOptions {
                 quiet_period: prompt_quiet, timeout: limit, newline: command_options.newline,
             }).await?;
             println!("Discovered prompt: {}", visible(session.prompt().text().as_bytes()));
+            if let Some(settings) = preparation_options {
+                println!("Vendor: {}", session.vendor());
+                let report = session.prepare(settings, command_options).await?;
+                for record in &report.records {
+                    println!("Preparation command: {} => {:?}", record.step.command, record.result.reason());
+                    if let Some(error) = &record.device_error {
+                        eprintln!("Preparation device rejection: {}", visible(error.as_bytes()));
+                    }
+                    if let Some(error) = record.result.error() {
+                        eprintln!("Preparation engine error: {}", visible(error.as_bytes()));
+                    }
+                }
+                println!("Preparation outcome: {:?}", report.outcome);
+                println!("Preparation steps: {}", report.records.len());
+                ensure!(report.accepted(), "vendor preparation failed: {:?}", report.outcome);
+            }
             let outcome = session.execute(args.command.as_deref().expect("clap requires command"),
                 command_options).await?;
             println!("Completion reason: {:?}", outcome.reason());
@@ -382,6 +426,20 @@ mod tests {
         assert!(Args::try_parse_from(argv.iter().copied()).is_ok());
         argv.extend(["--verify-echo", "linux"]);
         assert!(Args::try_parse_from(argv).is_err());
+    }
+
+    #[test]
+    fn vendor_preparation_is_explicit_and_requires_execution() {
+        let mut argv = BASE.to_vec();
+        argv.push("--prepare");
+        assert!(Args::try_parse_from(argv.iter().copied()).is_err());
+        argv.extend(["--execute", "eos", "--command", "show version", "--columns", "200"]);
+        let args = Args::try_parse_from(argv.iter().copied()).unwrap();
+        assert!(args.prepare);
+        assert!(matches!(args.execute, Some(super::PromptDriver::Eos)));
+        let mut argv = BASE.to_vec();
+        argv.extend(["--execute", "junos", "--command", "show version"]);
+        assert!(!Args::try_parse_from(argv).unwrap().prepare);
     }
 
     #[test]

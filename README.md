@@ -1,10 +1,35 @@
-# router-connect-rs — Phase 1 (0.5.0)
+# router-connect-rs — v0.6.0
 
-Standalone Rust library and asynchronous command engine for an authenticated interactive
-SSH PTY session. The transport preserves data and extended-data bytes; the
-CLI defaults to bounded idle-based raw capture. Opt-in prompt discovery,
-echo diagnostics and the command completion engine are available separately.
-Completion describes stream framing, not the remote command exit status.
+Asynchronous multi-vendor network CLI automation library and diagnostic CLI
+written in Rust. It uses russh and Tokio to execute commands on authenticated
+interactive SSH PTY sessions. The transport preserves data and extended-data
+bytes; the command engine provides terminal normalization, confirmed prompt
+discovery, echo verification/removal and prompt, timing or hybrid completion.
+
+The CLI defaults to bounded idle-based raw capture. Prompt-aware command
+execution and vendor preparation are explicitly opt-in. Command completion
+describes stream framing, not device CLI success or a remote exit status.
+
+### Release status
+
+| Version | Milestone |
+| --- | --- |
+| 0.1.0 | Asynchronous SSH transport and password authentication |
+| 0.1.1 | Public-key authentication and initial CLI BDD tests |
+| 0.1.2 | Embedded Rust SSH server and stateful regression fixtures |
+| 0.2.0 | Incremental terminal normalization |
+| 0.3.0 | Prompt discovery and exact prompt detection |
+| 0.4.0 | Echo verification and removal |
+| 0.5.0 | Prompt, timing and hybrid command completion |
+| 0.6.0 | Separate vendor drivers and opt-in session preparation |
+
+The default regression suite requires no external router. Manual interoperability
+has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The Zebra-RS
+tests use the generic `network-cli` profile; a dedicated driver and automated
+live Zebra-RS BDD scenarios are not yet implemented.
+
+See [Zebra-RS SSH integration lab](docs/zebra-rs-lab.md) for reproduction,
+observed results and current limitations.
 
 ## Build on the Linux lab VM
 
@@ -20,8 +45,9 @@ Current Rust stable via rustup, Cargo, C compiler and native build tools
 
 Version selection: russh 0.67.1 with default features (aws-lc-rs and RSA support). Cargo will
 generate Cargo.lock on first successful resolution; retain it in Git.
-No compiler or permitted dependency download was available in the creation
-workspace, so compilation and device tests are pending.
+Run the full regression suite on the target build environment before releasing.
+Earlier development stages were built and tested on the Ubuntu ARM64 lab VM;
+see the live Zebra-RS results below and in the lab guide.
 
 ## Host authenticity
 
@@ -34,7 +60,7 @@ Replace the example fingerprint below with the verified value. If the server
 negotiates a different key, verify and supply that key's fingerprint as well
 using another --fingerprint. Never trust a scan of an unverified network
 connection alone. Host certificates, SSH agent, password+MFA and keyboard-interactive
-authentication are out of scope for phase 1.
+authentication are not supported in v0.6.0.
 
 ## Test 1 — Linux
 
@@ -83,23 +109,42 @@ Validation for this change (on the lab VM):
 - Retest the original password authentication path.
 - If an encrypted key is available, test the passphrase prompt.
 
-## Next phases
+## Roadmap
 
-- Generic command completion: pattern, timing, hybrid with independent deadlines
-- Prompt discovery, echo verification, framing and ANSI/linefeed handling
-- Separate vendor drivers: Linux, Arista EOS, FRR, SONiC
-- Interactive jump/redispatch and verified session context stack
-- SSH ProxyJump, agent auth, structured responses, YAML integration
+| Planned version | Scope |
+| --- | --- |
+| 0.6.1 | Dedicated Zebra-RS vendor driver and opt-in live integration BDD tests |
+| 0.6.2 | Pager detection and continuation, following deterministic mock tests |
+| 0.7.0 | CLI mode management and explicit prompt renegotiation |
+| 0.8.0 | Jump-host support and verified session context transitions |
+| 0.9.0 | Concurrent device sessions |
 
-## Acceptance checklist
-- [ ] cargo check --all-targets
-- [ ] cargo test
-- [ ] Correct host fingerprint accepted; wrong fingerprint rejected
-- [ ] Valid password opens PTY and shell; incorrect password rejected
-- [ ] Linux uname -a raw response
-- [ ] Arista show version raw response
-- [ ] Capture shows echo, output, prompt (device-dependent)
-- [ ] Disconnect releases SSH session
+These are planned milestones, not implemented features. ProxyJump, SSH agent
+authentication, structured responses and YAML integration remain candidates for
+subsequent work.
+
+## Release verification
+
+Run on the release checkout before committing or tagging:
+
+```bash
+cargo check --all-targets
+cargo test
+cargo build
+```
+
+Manual lab evidence collected during development:
+
+- Ubuntu/OpenSSH: password and public-key authentication, PTY/raw capture and
+  delayed output demonstrating the difference between idle and hybrid completion.
+- Embedded SSH fixtures: offline regression coverage for authentication,
+  stream fragmentation, terminal normalization, prompt/echo detection,
+  timeouts and vendor preparation; rerun the suite for this release.
+- Zebra-RS 26.12.4: public-key SSH, native router prompt, routing table,
+  command echo removal, hybrid completion, device CLI rejection and pager
+  timeout (see the [observed results](docs/zebra-rs-lab.md#observed-results)).
+- Live Arista EOS, IOS, Junos, FRR and SONiC driver preparation are not claimed
+  as validated by the Zebra-RS lab.
 
 ## BDD regression tests
 
@@ -343,8 +388,8 @@ fragmented prompt may still have a delayed suffix, e.g. trailing whitespace.
 Use Hybrid for normal multi-command reuse. Reconnect or explicitly establish
 a known-safe CLI context after failure; rediscovery must never send a blank
 probe to an active command or password dialogue. Nested jump login, privilege
-mode changes, pager interaction, remote exit status and vendor preparation
-commands remain future work.
+mode changes, interactive pager handling and remote exit status remain future
+work. Opt-in vendor preparation was added in v0.6.0 (see below).
 
 ### Opt-in CLI
 
@@ -355,7 +400,8 @@ cargo run --bin router-connect -- \
   --command 'whoami'
 ```
 
-`--execute linux|network-cli|junos` selects a prompt profile.
+`--execute linux|network-cli|junos|eos|ios|frr|sonic` selects the explicit vendor
+profile (the additional drivers were introduced in v0.6.0).
 `--completion prompt|timing|hybrid` defaults to hybrid.
 `--timeout` is the overall command budget in seconds (also separately used
 for SSH connection and discovery); `--idle-ms` controls Timing;
@@ -365,3 +411,92 @@ and `--echo-with-prompt` preserve the existing echo settings.
 The new mode is exclusive with the old diagnostics. Exit status indicates
 the local framing result, not the remote command's exit code. The CLI
 reports the reason and partial payload even on command framing errors.
+
+## Vendor Drivers (0.6.0)
+
+The generic `CommandSession` and `PromptProfile` remain available. A
+`VendorDriver` provides the explicitly chosen prompt profile, a session-local
+preparation plan and conservative CLI-error recognition for preparation.
+`VendorSession` delegates execution to the existing command engine and
+blocks application commands after unsuccessful preparation. It never infers
+a device OS from its prompt, enters privilege/configuration mode, commits
+configuration or writes startup files.
+
+| Driver | CLI context | Paging preparation | Width preparation |
+| --- | --- | --- | --- |
+| linux | conventional shell | none | SSH PTY |
+| eos | EOS EXEC | `terminal length 0` | SSH PTY |
+| ios | IOS/IOS XE EXEC | `terminal length 0` | `terminal width N` |
+| junos | operational CLI | `set cli screen-length 0` | `set cli screen-width N` |
+| frr | vtysh | `no terminal paginate` | SSH PTY |
+| sonic | SONiC Linux shell | none | SSH PTY |
+| network-cli | generic EXEC prompt | unsupported | SSH PTY |
+
+EOS preparation is restricted to EXEC mode because the same terminal length
+setting in configuration mode may be persistent. Junos screen length zero
+also turns off the session's restart-on-upgrade setting (see Juniper reference).
+FRR is scoped to vtysh; a separately configured VTYSH_PAGER or version can
+affect actual paging. Neither vtysh.conf nor environment variables are edited.
+Linux and SONiC do not modify PS1, environment or shell startup files.
+
+The IOS width range 40..511 and Junos range 40..1024 are conservative driver
+policies. An unsupported width is rejected before the first preparation
+command. The default CLI width is the requested SSH PTY column count (200 by
+default). Preparation never changes the already negotiated PTY dimensions.
+
+### Usage
+
+```bash
+cargo run --bin router-connect -- \
+  --host 192.0.2.10 --username operator --fingerprint "$FINGERPRINT" \
+  --key "$HOME/.ssh/YOUR_EXISTING_KEY" \
+  --execute eos --prepare --completion hybrid --command 'show version'
+```
+
+Preparation is explicitly opt-in: omitting `--prepare` retains v0.5 behavior.
+The existing diagnostic modes still accept the original profile names.
+`--skip-paging` and `--skip-cli-width` independently omit preparation steps.
+The generic `network-cli` grammar deliberately refuses preparation.
+
+### Rust API
+
+```rust
+use router_connect_rs::{VendorSession, PreparationOptions, CommandOptions,
+    DiscoveryOptions, vendors::eos::EosDriver};
+
+let mut session = VendorSession::discover(
+    &mut cli, &EosDriver, DiscoveryOptions::default(),
+).await?;
+let report = session.prepare(
+    PreparationOptions::default(), CommandOptions::default(),
+).await?;
+assert!(report.accepted());
+let result = session.execute("show version", CommandOptions::default()).await?;
+println!("{}", result.output());
+```
+
+The plan is validated before any preparation command is sent. Every step
+forces Required echo verification and Hybrid completion, even if the user's
+normal command uses Timing/Optional. Each step inherits the absolute command
+budget. The report retains individual CommandResults and recognized CLI
+rejection lines. Preparation states: NotRequested, Prepared, Failed.
+Outcomes: Prepared, CommandFailed, DeviceRejected.
+Failure, invalid plan or cancellation is sticky; no next command/retry is
+sent. Preparation is one-shot per VendorSession. A zero-step shell plan is
+reported as Prepared with 0 steps, not as a change of remote settings.
+
+Prepared means the steps were framed successfully with no recognized CLI
+error, **not** that the actual remote settings were independently read back.
+The error recognition is conservative and not exhaustive across OS releases.
+Interactive pager response, privilege changes, login through a jump host,
+automatic OS detection and Huawei-specific CLIs remain out of scope.
+Real device verification is required; the embedded SSH fixtures are scripted
+stateful models and do not implement full vendor operating systems.
+
+### Vendor documentation
+
+- Arista EOS CLI: https://www.arista.com/en/um-eos/eos-command-line-interface-cli
+- Cisco IOS terminal length and width: https://www.cisco.com/c/en/us/td/docs/ios/fundamentals/command/reference/cf_book/cf_s5.html
+- Junos screen length: https://www.juniper.net/documentation/us/en/software/junos/cli-reference/topics/ref/command/set-cli-screen-length-junos-cli.html
+- Junos screen width: https://www.juniper.net/documentation/us/en/software/junos/cli-reference/topics/ref/command/set-cli-screen-width-junos-cli.html
+- FRR vtysh pager: https://docs.frrouting.org/en/stable-7.4/vtysh.html

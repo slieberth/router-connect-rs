@@ -25,3 +25,20 @@ impl PromptProfile for NetworkCliPrompt {
         identifier(body).then_some(kind)
     }
 }
+
+use super::driver::{PreparationOptions, PreparationStep, VendorDriver, network_error};
+use anyhow::{Result, bail};
+
+/// Compatibility profile for generic network CLI execution. No safe vendor
+/// preparation can be inferred from a shared prompt grammar.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GenericNetworkDriver;
+
+impl VendorDriver for GenericNetworkDriver {
+    fn name(&self) -> &'static str { "network-cli" }
+    fn prompt_profile(&self) -> &dyn PromptProfile { &NetworkCliPrompt }
+    fn preparation_plan(&self, _: PromptKind, _: PreparationOptions) -> Result<Vec<PreparationStep>> {
+        bail!("select an explicit vendor before session preparation")
+    }
+    fn preparation_error(&self, output: &str) -> Option<String> { network_error(output) }
+}

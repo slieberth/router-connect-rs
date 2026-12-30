@@ -23,3 +23,21 @@ impl PromptProfile for LinuxPrompt {
         Some(kind)
     }
 }
+
+use super::driver::{PreparationOptions, PreparationStep, VendorDriver};
+use anyhow::{Result, ensure};
+
+/// Conventional Linux shell. PTY dimensions are negotiated in SSH; do not
+/// modify PS1, environment variables, shell startup files or system settings.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LinuxDriver;
+
+impl VendorDriver for LinuxDriver {
+    fn name(&self) -> &'static str { "linux" }
+    fn prompt_profile(&self) -> &dyn PromptProfile { &LinuxPrompt }
+    fn preparation_plan(&self, kind: PromptKind, _: PreparationOptions) -> Result<Vec<PreparationStep>> {
+        ensure!(matches!(kind, PromptKind::ShellUser | PromptKind::ShellRoot), "Linux shell required");
+        Ok(Vec::new())
+    }
+    fn preparation_error(&self, _: &str) -> Option<String> { None }
+}

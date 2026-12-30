@@ -424,3 +424,128 @@ async fn cancelled_command_keeps_session_unusable() {
     cli.disconnect(Duration::from_secs(5)).await.unwrap();
     server.stop().await.unwrap();
 }
+
+async fn vendor_transport(vendor: mock_ssh::MockVendor) -> (mock_ssh::MockServer, CliTransport) {
+    let server = mock_ssh::MockServer::start_vendor(vendor).await.unwrap();
+    let cli = CliTransport::connect_with_auth(config(&server), AuthMethod::PrivateKey {
+        path: server.key_path().to_path_buf(), passphrase: None,
+    }).await.unwrap();
+    (server, cli)
+}
+
+#[tokio::test]
+async fn vendor_preparation_changes_mock_state_on_same_session_in_order() {
+    use router_connect_rs::{VendorSession, VendorDriver, PreparationOptions, PreparationState,
+        CompletionMode, vendors::{eos::EosDriver, ios::IosDriver, junos::JunosDriver, frr::FrrDriver}};
+    use mock_ssh::MockVendor::*;
+    let cases: &[(mock_ssh::MockVendor, &dyn VendorDriver, &[&str], &str)] = &[
+        (Eos, &EosDriver, &["terminal length 0"], "PAGING=OFF\nWIDTH=PTY\n"),
+        (Ios, &IosDriver, &["terminal length 0", "terminal width 200"], "PAGING=OFF\nWIDTH=200\n"),
+        (Junos, &JunosDriver, &["set cli screen-length 0", "set cli screen-width 200"], "PAGING=OFF\nWIDTH=200\n"),
+        (Frr, &FrrDriver, &["no terminal paginate"], "PAGING=OFF\nWIDTH=PTY\n"),
+    ];
+    for (vendor, driver, expected, state) in cases {
+        let (server, mut cli) = vendor_transport(*vendor).await;
+        {
+            let mut session = VendorSession::discover(&mut cli, *driver, discovery_options()).await.unwrap();
+            let opts = command_options(CompletionMode::Hybrid);
+            let report = session.prepare(PreparationOptions::default(), opts).await.unwrap();
+            assert!(report.accepted());
+            assert_eq!(report.records.iter().map(|r| r.step.command.as_str()).collect::<Vec<_>>().as_slice(), *expected);
+            assert_eq!(session.preparation_state(), PreparationState::Prepared);
+            assert!(session.prepare(PreparationOptions::default(), opts).await.is_err());
+            let result = session.execute("show vendor status", opts).await.unwrap();
+            assert_eq!(result.output(), *state);
+            let commands = server.commands();
+            let observed: Vec<&str> = commands.iter().map(String::as_str).filter(|c| !c.is_empty()).collect();
+            let mut order = expected.to_vec();
+            order.push("show vendor status");
+            assert_eq!(observed, order);
+        }
+        cli.disconnect(Duration::from_secs(5)).await.unwrap();
+        server.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn preparation_device_rejection_blocks_application_command() {
+    use router_connect_rs::{VendorSession, PreparationOptions, PreparationOutcome, PreparationState,
+        CompletionMode, SessionState, vendors::eos::EosDriver};
+    let (server, mut cli) = vendor_transport(mock_ssh::MockVendor::EosRejected).await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &EosDriver, discovery_options()).await.unwrap();
+        let opts = command_options(CompletionMode::Hybrid);
+        let report = session.prepare(PreparationOptions::default(), opts).await.unwrap();
+        assert_eq!(report.outcome, PreparationOutcome::DeviceRejected);
+        assert!(report.records[0].result.completed());
+        assert_eq!(session.preparation_state(), PreparationState::Failed);
+        assert_eq!(session.state(), SessionState::NeedsResync);
+        assert!(session.execute("show vendor status", opts).await.is_err());
+        assert!(!server.commands().iter().any(|c| c == "show vendor status"));
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn preparation_mode_and_width_validation_act_before_any_setup_command() {
+    use router_connect_rs::{VendorSession, VendorDriver, PreparationOptions, PreparationState,
+        CompletionMode, vendors::{eos::EosDriver, ios::IosDriver}};
+    use mock_ssh::MockVendor::*;
+    let cases: &[(mock_ssh::MockVendor, &dyn VendorDriver, PreparationOptions)] = &[
+        (EosConfig, &EosDriver, PreparationOptions::default()),
+        (Ios, &IosDriver, PreparationOptions { terminal_width: Some(600), ..Default::default() }),
+    ];
+    for (vendor, driver, settings) in cases {
+        let (server, mut cli) = vendor_transport(*vendor).await;
+        {
+            let mut session = VendorSession::discover(&mut cli, *driver, discovery_options()).await.unwrap();
+            let opts = command_options(CompletionMode::Hybrid);
+            assert!(session.prepare(*settings, opts).await.is_err());
+            assert_eq!(session.preparation_state(), PreparationState::Failed);
+            assert!(session.execute("show vendor status", opts).await.is_err());
+            assert!(server.commands().iter().all(|c| c.is_empty()));
+        }
+        cli.disconnect(Duration::from_secs(5)).await.unwrap();
+        server.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn preparation_timeout_is_a_structured_failure() {
+    use router_connect_rs::{VendorSession, PreparationOptions, PreparationOutcome, CommandOptions,
+        CompletionMode, CompletionReason, SessionState, vendors::eos::EosDriver};
+    let (server, mut cli) = vendor_transport(mock_ssh::MockVendor::EosTimeout).await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &EosDriver, discovery_options()).await.unwrap();
+        let opts = CommandOptions { timeout: Duration::from_millis(650), ..command_options(CompletionMode::Hybrid) };
+        let report = session.prepare(PreparationOptions::default(), opts).await.unwrap();
+        assert_eq!(report.outcome, PreparationOutcome::CommandFailed);
+        assert_eq!(report.records[0].result.reason(), CompletionReason::DeadlineExceeded);
+        assert_eq!(session.state(), SessionState::NeedsResync);
+        assert!(session.execute("show vendor status", opts).await.is_err());
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn shell_drivers_do_not_send_environment_modification_commands() {
+    use router_connect_rs::{VendorSession, VendorDriver, PreparationOptions, CompletionMode,
+        vendors::{linux::LinuxDriver, sonic::SonicDriver}};
+    use mock_ssh::MockVendor::*;
+    for (vendor, driver) in [(Linux, &LinuxDriver as &dyn VendorDriver), (Sonic, &SonicDriver)] {
+        let (server, mut cli) = vendor_transport(vendor).await;
+        {
+            let mut session = VendorSession::discover(&mut cli, driver, discovery_options()).await.unwrap();
+            let opts = command_options(CompletionMode::Hybrid);
+            let report = session.prepare(PreparationOptions::default(), opts).await.unwrap();
+            assert!(report.accepted());
+            assert!(report.records.is_empty());
+            assert!(server.commands().iter().all(|c| c.is_empty()));
+            assert_eq!(session.execute("whoami", opts).await.unwrap().output(), "tester\n");
+        }
+        cli.disconnect(Duration::from_secs(5)).await.unwrap();
+        server.stop().await.unwrap();
+    }
+}

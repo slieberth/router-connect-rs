@@ -434,6 +434,45 @@ fn command_payload_line_count(w: &mut BddWorld, expected: String, count: usize) 
         ok, "Command payload missing or unexpected exact line count");
 }
 
+#[given(regex = r#"^a vendor SSH fixture "(.+)"$"#)]
+async fn vendor_fixture(w: &mut BddWorld, name: String) {
+    use mock_ssh::MockVendor::*;
+    let kind = match name.as_str() {
+        "linux" => Linux, "eos" => Eos, "ios" => Ios, "junos" => Junos,
+        "frr" => Frr, "sonic" => Sonic, "eos-rejected" => EosRejected,
+        "eos-config" => EosConfig, "eos-timeout" => EosTimeout,
+        _ => panic!("Unknown vendor fixture"),
+    };
+    let start = allure::now_ms();
+    match mock_ssh::MockServer::start_vendor(kind).await {
+        Ok(server) => {
+            w.key = Some(server.key_path().to_path_buf());
+            w.fingerprint = Some(server.fingerprint().to_owned());
+            w.mock = Some(server);
+            w.record(&format!("Given vendor SSH fixture {name}"), start, true, "");
+        }
+        Err(_) => w.record("Given vendor SSH fixture", start, false, "Cannot start vendor mock SSH server"),
+    }
+}
+
+#[when(regex = r#"^I execute vendor "(.+)" with preparation (enabled|disabled) and columns (\d+)$"#)]
+async fn execute_vendor(w: &mut BddWorld, vendor: String, preparation: String, columns: u32) {
+    let mut args = w.ssh_args(w.key.as_ref().unwrap(), w.fingerprint.as_deref().unwrap());
+    args.extend(cli_args(&["--execute", &vendor, "--command", "show vendor status",
+        "--columns", &columns.to_string(), "--timeout", "2", "--prompt-quiet-ms", "150",
+        "--hybrid-quiet-ms", "200"]));
+    if preparation == "enabled" { args.push("--prepare".into()); }
+    w.command = Some("show vendor status".into());
+    invoke(w, &format!("When I execute vendor {vendor} with preparation {preparation}"), args).await;
+}
+
+#[then(regex = r#"^mock command "(.+)" was (sent|not sent)$"#)]
+fn mock_command_observed(w: &mut BddWorld, command: String, action: String) {
+    let observed = w.mock.as_ref().expect("Missing vendor mock").commands().contains(&command);
+    w.check(&format!("Then mock command {command} was {action}"),
+        observed == (action == "sent"), "Unexpected vendor command sequence");
+}
+
 #[tokio::main]
 async fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

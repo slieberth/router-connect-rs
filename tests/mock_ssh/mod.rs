@@ -7,12 +7,29 @@ use russh::{
     keys::{Algorithm, HashAlg, PrivateKey},
     server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey},
 };
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::{Arc, Mutex}, time::Duration};
 use tempfile::NamedTempFile;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::{sleep, timeout}};
 use uuid::Uuid;
 
 pub use scenario::PROMPT;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MockVendor { Linux, Eos, Ios, Junos, Frr, Sonic, EosRejected, EosConfig, EosTimeout }
+
+impl MockVendor {
+    fn prompt(self) -> &'static str {
+        match self {
+            Self::Linux => PROMPT,
+            Self::Eos | Self::EosRejected | Self::EosTimeout => "edge01#",
+            Self::EosConfig => "edge01(config)#",
+            Self::Ios => "ios01#",
+            Self::Junos => "tester@mx1>",
+            Self::Frr => "frr01#",
+            Self::Sonic => "tester@sonic:~$",
+        }
+    }
+}
 
 pub struct MockServer {
     addr: std::net::SocketAddr,
@@ -21,10 +38,15 @@ pub struct MockServer {
     client_key: NamedTempFile,
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
+    commands: Arc<Mutex<Vec<String>>>,
 }
 
 impl MockServer {
     pub async fn start() -> Result<Self> {
+        Self::start_vendor(MockVendor::Linux).await
+    }
+
+    pub async fn start_vendor(vendor: MockVendor) -> Result<Self> {
         // Generate separate, ephemeral host and client identities.
         let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)?;
         let fingerprint = host_key.public_key().fingerprint(HashAlg::Sha256).to_string();
@@ -43,6 +65,7 @@ impl MockServer {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let addr = listener.local_addr()?;
         let (stop, mut shutdown) = oneshot::channel::<()>();
+        let commands = Arc::new(Mutex::new(Vec::new()));
         let handler = MockHandler {
             allowed_key,
             password: password.clone(),
@@ -51,7 +74,11 @@ impl MockServer {
             shell: false,
             input: Vec::new(),
             response: None,
-            prompt: PROMPT,
+            prompt: vendor.prompt(),
+            vendor,
+            paging_off: false,
+            width: None,
+            commands: commands.clone(),
         };
 
         // One independent connection per scenario. Binding precedes returning
@@ -78,13 +105,14 @@ impl MockServer {
                 }
             }
         });
-        Ok(Self { addr, fingerprint, password, client_key: key_file, stop: Some(stop), task: Some(task) })
+        Ok(Self { addr, fingerprint, password, client_key: key_file, stop: Some(stop), task: Some(task), commands })
     }
 
     pub fn port(&self) -> u16 { self.addr.port() }
     pub fn fingerprint(&self) -> &str { &self.fingerprint }
     pub fn key_path(&self) -> &Path { self.client_key.path() }
     pub fn password(&self) -> &str { &self.password }
+    pub fn commands(&self) -> Vec<String> { self.commands.lock().unwrap().clone() }
 
     pub async fn stop(mut self) -> Result<()> {
         if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
@@ -117,6 +145,10 @@ struct MockHandler {
     input: Vec<u8>,
     response: Option<JoinHandle<()>>,
     prompt: &'static str,
+    vendor: MockVendor,
+    paging_off: bool,
+    width: Option<u16>,
+    commands: Arc<Mutex<Vec<String>>>,
 }
 
 impl Drop for MockHandler {
@@ -159,7 +191,7 @@ impl server::Handler for MockHandler {
         if self.channel == Some(channel) && self.pty && !self.shell {
             self.shell = true;
             session.channel_success(channel)?;
-            session.data(channel, format!("Mock SSH ready\r\n{PROMPT} ").into_bytes())?;
+            session.data(channel, format!("Mock SSH ready\r\n{} ", self.prompt).into_bytes())?;
         } else { session.channel_failure(channel)?; }
         Ok(())
     }
@@ -182,7 +214,10 @@ impl server::Handler for MockHandler {
             "" if self.prompt == "unstable#" => "different#",
             _ => self.prompt,
         };
-        let chunks = scenario::response(&command, self.prompt);
+        self.commands.lock().unwrap().push(command.clone());
+        let chunks = scenario::vendor_response(self.vendor, &command, self.prompt,
+            &mut self.paging_off, &mut self.width)
+            .unwrap_or_else(|| scenario::response(&command, self.prompt));
         let handle = session.handle();
         // Crucial: delay OUTSIDE the handler, so russh can flush earlier chunks
         // and process a disconnect while the next response is delayed.
