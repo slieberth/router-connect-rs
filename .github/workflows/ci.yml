@@ -1,0 +1,44 @@
+name: Router Connect CI
+
+on:
+  push:
+    branches: [main, 'feature/**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: router-connect-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  release-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RC_BDD_ALLURE_DIR: ${{ runner.temp }}/router-connect-allure
+      RC_BDD_NO_TRANSCRIPTS: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Native build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+      - name: Stable Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup override set stable
+      - name: Offline release gate
+        run: bash scripts/release-check.sh
+      - name: Offline Allure results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: router-connect-allure-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/router-connect-allure
+          if-no-files-found: warn
+          retention-days: 7

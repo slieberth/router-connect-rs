@@ -3,7 +3,10 @@ use russh::{Channel, ChannelMsg, Disconnect, client};
 use russh::keys::{HashAlg, PublicKeyOrCertificate, load_secret_key};
 use russh::keys::key::PrivateKeyWithHashAlg;
 use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
-use tokio::time::{Instant, timeout, timeout_at};
+use tokio::time::{Instant, timeout_at};
+
+const MAX_STARTUP_BYTES: usize = 8 * 1024 * 1024;
+const MAX_STARTUP_EVENTS: usize = 4096;
 
 pub struct ConnectConfig {
     pub host: String,
@@ -14,6 +17,40 @@ pub struct ConnectConfig {
     pub terminal: String,
     pub columns: u32,
     pub rows: u32,
+}
+
+impl ConnectConfig {
+    /// Validate local inputs without performing DNS, network I/O or authentication.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(!self.host.is_empty() && !self.host.chars().any(|c| c.is_whitespace() || c.is_control()),
+            "invalid SSH host");
+        ensure!(self.port != 0, "SSH port must be positive");
+        ensure!(!self.username.trim().is_empty() && !self.username.chars().any(char::is_control),
+            "invalid SSH username");
+        ensure!(!self.terminal.is_empty() && self.terminal.len() <= 128
+            && self.terminal.bytes().all(|b| b.is_ascii_graphic()), "invalid PTY terminal");
+        ensure!((1..=65535).contains(&self.columns) && (1..=65535).contains(&self.rows),
+            "PTY dimensions must be in 1..=65535");
+        ensure!(!self.host_fingerprints.is_empty(), "at least one verified host fingerprint is required");
+        ensure!(self.host_fingerprints.iter().all(|fp| valid_fingerprint(fp)),
+            "fingerprints must use OpenSSH SHA256 format");
+        checked_deadline(self.connect_timeout, "connection")?;
+        Ok(())
+    }
+}
+
+fn valid_fingerprint(fp: &str) -> bool {
+    // SHA-256 is 32 bytes: 43 unpadded base64 characters. The last
+    // character has two zero padding bits. No decoding dependency needed.
+    fp.strip_prefix("SHA256:").is_some_and(|s| {
+        s.len() == 43 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+            && s.as_bytes().last().is_some_and(|b| b"AEIMQUYcgkosw048".contains(b))
+    })
+}
+
+fn checked_deadline(limit: Duration, operation: &str) -> Result<Instant> {
+    ensure!(!limit.is_zero(), "{operation} timeout must be positive");
+    Instant::now().checked_add(limit).with_context(|| format!("{operation} deadline overflow"))
 }
 
 /// Explicit authentication choice. Secrets are deliberately not Debug or Display.
@@ -57,6 +94,7 @@ pub struct CliTransport {
     session: client::Handle<HostVerifier>,
     channel: Channel<client::Msg>,
     pending: VecDeque<ReadEvent>,
+    pending_bytes: usize,
     closed: bool,
 }
 
@@ -68,10 +106,8 @@ impl CliTransport {
 
     /// Connect using exactly the selected authentication method; no implicit fallback.
     pub async fn connect_with_auth(config: ConnectConfig, auth: AuthMethod) -> Result<Self> {
-        ensure!(!config.host_fingerprints.is_empty(), "at least one verified host fingerprint is required");
-        ensure!(config.host_fingerprints.iter().all(|fp| fp.starts_with("SHA256:")),
-                "fingerprints must use OpenSSH SHA256 format");
-        let deadline = Instant::now() + config.connect_timeout;
+        config.validate()?;
+        let deadline = checked_deadline(config.connect_timeout, "connection")?;
         let verifier = HostVerifier { fingerprints: config.host_fingerprints };
         let mut session = timeout_at(deadline, client::connect(
             Arc::new(client::Config::default()),
@@ -108,8 +144,9 @@ impl CliTransport {
         let channel = timeout_at(deadline, session.channel_open_session())
             .await.context("channel open timeout")??;
         let mut transport = Self {
-            session, channel, pending: VecDeque::new(), closed: false,
+            session, channel, pending: VecDeque::new(), pending_bytes: 0, closed: false,
         };
+        let setup: Result<()> = async {
         timeout_at(deadline, transport.channel.request_pty(
             true, &config.terminal, config.columns, config.rows, 0, 0, &[],
         )).await.context("PTY request timeout")??;
@@ -117,19 +154,28 @@ impl CliTransport {
         timeout_at(deadline, transport.channel.request_shell(true))
             .await.context("shell request timeout")??;
         transport.await_request_reply(deadline, "shell").await?;
+        Ok(())
+        }.await;
+        if let Err(error) = setup {
+            // Keep the original error; allow a separate bounded cleanup budget.
+            let _ = transport.disconnect(Duration::from_secs(2)).await;
+            return Err(error);
+        }
         Ok(transport)
     }
 
     async fn await_request_reply(&mut self, deadline: Instant, request: &str) -> Result<()> {
         loop {
+            ensure!(Instant::now() < deadline, "{request} reply timeout");
             let msg = timeout_at(deadline, self.channel.wait()).await
                 .with_context(|| format!("{request} reply timeout"))?;
             match msg {
                 Some(ChannelMsg::Success) => return Ok(()),
                 Some(ChannelMsg::Failure) => bail!("{request} denied by SSH server"),
-                Some(ChannelMsg::Data { data }) => self.pending.push_back(ReadEvent::Data(data.to_vec())),
-                Some(ChannelMsg::ExtendedData { ext, data }) => self.pending.push_back(
-                    ReadEvent::ExtendedData { stream: ext, data: data.to_vec() }),
+                Some(ChannelMsg::Data { data }) => queue_startup(
+                    &mut self.pending, &mut self.pending_bytes, ReadEvent::Data(data.to_vec()))?,
+                Some(ChannelMsg::ExtendedData { ext, data }) => queue_startup(
+                    &mut self.pending, &mut self.pending_bytes, ReadEvent::ExtendedData { stream: ext, data: data.to_vec() })?,
                 Some(ChannelMsg::Eof | ChannelMsg::Close) | None => bail!("channel closed during {request}"),
                 _ => {}
             }
@@ -139,21 +185,26 @@ impl CliTransport {
     /// Sends bytes unchanged. No newline, echo handling, prompt matching or retry.
     pub async fn write(&self, data: &[u8], limit: Duration) -> Result<()> {
         ensure!(!self.closed, "channel already closed");
-        timeout(limit, self.channel.data(data)).await.context("write timeout")??;
+        let deadline = checked_deadline(limit, "write")?;
+        timeout_at(deadline, self.channel.data(data)).await.context("write timeout")??;
         Ok(())
     }
 
     /// Read one SSH data event, preserving bytes and extended-data stream number.
     /// Control messages do not reset the deadline.
     pub async fn read(&mut self, limit: Duration) -> Result<ReadEvent> {
+        // Validate even when buffered data is available. Zero is a
+        // nonblocking buffered read; it never waits on the wire.
+        let deadline = Instant::now().checked_add(limit).context("read deadline overflow")?;
         if let Some(event) = self.pending.pop_front() {
+            self.pending_bytes -= event_bytes(&event);
             return Ok(event);
         }
         if self.closed {
             return Ok(ReadEvent::Closed);
         }
-        let deadline = Instant::now() + limit;
         loop {
+            if Instant::now() >= deadline { return Ok(ReadEvent::Timeout); }
             match timeout_at(deadline, self.channel.wait()).await {
                 Err(_) => return Ok(ReadEvent::Timeout),
                 Ok(Some(ChannelMsg::Data { data })) if !data.is_empty() =>
@@ -170,9 +221,49 @@ impl CliTransport {
     }
 
     pub async fn disconnect(self, limit: Duration) -> Result<()> {
-        timeout(limit, self.session.disconnect(
+        let deadline = checked_deadline(limit, "disconnect")?;
+        timeout_at(deadline, self.session.disconnect(
             Disconnect::ByApplication, "client disconnect", "en",
         )).await.context("disconnect timeout")??;
         Ok(())
+    }
+}
+
+fn event_bytes(event: &ReadEvent) -> usize {
+    match event {
+        ReadEvent::Data(data) | ReadEvent::ExtendedData { data, .. } => data.len(),
+        _ => 0,
+    }
+}
+
+fn queue_startup(queue: &mut VecDeque<ReadEvent>, bytes: &mut usize, event: ReadEvent) -> Result<()> {
+    let len = event_bytes(&event);
+    if len == 0 { return Ok(()); }
+    ensure!(queue.len() < MAX_STARTUP_EVENTS && bytes.saturating_add(len) <= MAX_STARTUP_BYTES,
+        "SSH startup data limit exceeded");
+    *bytes += len;
+    queue.push_back(event);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn startup_buffer_limits_bytes_and_event_count() {
+        let mut queue = VecDeque::new();
+        let mut bytes = 0;
+        queue_startup(&mut queue, &mut bytes, ReadEvent::Data(vec![0; MAX_STARTUP_BYTES])).unwrap();
+        assert!(queue_startup(&mut queue, &mut bytes, ReadEvent::Data(vec![1])).is_err());
+        assert_eq!(queue.len(), 1);
+        assert_eq!(bytes, MAX_STARTUP_BYTES);
+        queue.clear();
+        bytes = 0;
+        for _ in 0..MAX_STARTUP_EVENTS {
+            queue_startup(&mut queue, &mut bytes, ReadEvent::ExtendedData { stream: 1, data: vec![1] }).unwrap();
+        }
+        assert!(queue_startup(&mut queue, &mut bytes, ReadEvent::Data(vec![1])).is_err());
+        queue_startup(&mut queue, &mut bytes, ReadEvent::Data(vec![])).unwrap();
+        assert_eq!(bytes, MAX_STARTUP_EVENTS);
     }
 }

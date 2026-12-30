@@ -6,8 +6,9 @@ use anyhow::{Result, Context};
 /// Includes the root context. Bound the number of suspended contexts.
 pub const MAX_CONTEXT_DEPTH: usize = 8;
 
-/// No credentials or host-key callbacks are provided here. The caller must
-/// arrange verified, noninteractive authentication for any nested SSH client.
+/// This plan contains no credentials or host-key callbacks. For an explicit
+/// in-band dialog use enter_context_dialog; otherwise arrange noninteractive
+/// authentication. Strict nested host-key verification is caller-managed.
 pub struct JumpPlan<'a> {
     pub(crate) command: String,
     pub(crate) driver: &'a dyn VendorDriver,

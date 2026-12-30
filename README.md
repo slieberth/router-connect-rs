@@ -1,4 +1,4 @@
-# router-connect-rs — v0.10.0 (development)
+# router-connect-rs — v0.12.0 (release candidate)
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -27,7 +27,9 @@ describes stream framing, not device CLI success or a remote exit status.
 | 0.7.0 | Explicit CLI mode transitions and confirmed prompt renegotiation |
 | 0.8.0 | Interactive jump-host context stack and verified real Zebra-RS redispatch |
 | 0.9.0 | Bounded concurrent device sessions and structured results (validated) |
-| 0.10.0 | Named persistent sessions, exclusive reuse and explicit reconnect (pending validation) |
+| 0.10.0 | Named persistent sessions, exclusive reuse and explicit reconnect (validated) |
+| 0.11.0 | Ordered interactive CLI dialogs and sensitive response handling (validated) |
+| 0.12.0 | Release hardening, API contract and CI gate (pending validation) |
 
 The default regression suite requires no external router. Manual interoperability
 has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
@@ -922,6 +924,12 @@ batch timings.
 
 ## Persistent Session Management (0.10.0)
 
+Validated on Ubuntu ARM64: 82 offline Cucumber scenarios and all six persistent
+integration tests passed. The live example reused Linux, direct Zebra-RS and
+nested Zebra-RS sessions for two rounds. The jump context remained at depth 2
+in both rounds, then returned to Linux at depth 1; all three sessions closed OK.
+
+
 SessionRegistry complements (does not replace) SessionManager. One named
 entry owns a fresh authenticated SSH transport and a VendorSession. The
 internal engine supports owned or borrowed transports; the existing
@@ -1027,3 +1035,106 @@ Compilation and execution of this patch are pending on the lab VM.
 
 Additional vendors, native ProxyJump and Python bindings are follow-up
 features, not prerequisites for this proposed core release.
+
+
+## Explicit interactive dialogs (0.11.0)
+
+Validated on Ubuntu ARM64: 93 offline Cucumber scenarios (518 steps), all 11
+interactive dialog integration tests and the live Bash example passed.
+Both replies were sent, the command echo and final prompt were verified,
+the sensitive transcript was suppressed, and a follow-up whoami returned
+tester on the same connection.
+
+
+A dialog is an opt-in ordered list of exact active terminal lines and single-line
+replies. This is in-band PTY interaction, not the SSH keyboard-interactive
+authentication protocol. The outer SSH connection still uses pinned host keys
+and password or public-key authentication.
+
+```rust
+use router_connect_rs::{CommandOptions, DialogPlan, DialogStep};
+use std::time::Duration;
+// registry is an existing SessionRegistry with a confirmed "linux" session.
+let plan = DialogPlan::new(vec![
+    DialogStep::reply("Confirm? ", "yes")?,
+    DialogStep::secret("Password: ", rpassword::prompt_password("Password: ")? )?,
+], Duration::from_millis(300))?;
+let report = registry.execute_dialog("linux", "trusted-interactive-command",
+    CommandOptions::default(), &plan).await?;
+assert!(report.completed());
+assert!(report.output.is_none());
+```
+
+- Exact active-line matches (including trailing spaces), no substring/regex
+  password guessing. Require a verified initial command echo, complete parser
+  state, fresh bytes, and quiet time before sending each reply.
+- At most 16 unique ordered markers, one response per step, one absolute
+  command deadline. Missing/repeated/out-of-order known steps fail closed;
+  unknown questions receive no input and eventually time out.
+- Public-only plans return normalized output (including dialog text).
+  Plans containing any secret suppress the entire result transcript and error
+  strings, even if a target echoes the secret back. The in-memory parser and
+  SSH buffers are not zeroized; do not enable dependency-level wire logging.
+  A remote endpoint may independently log or later emit secrets; this is not
+  a credential vault or a guarantee against a malicious remote.
+- Dialogs cannot run together with automatic paging in this release. They
+  require Hybrid completion and required echo. Cancellation after a command
+  starts leaves the session invalidated. No automatic replay.
+- VendorSession and SessionRegistry also expose enter_context_dialog with a
+  caller-provided JumpPlan. Like ordinary context transitions, the target
+  prompt is independently confirmed before the context stack changes.
+  The nested SSH client must already have strict host-key verification
+  configured. Do not send blanket "yes" to unknown host-key questions.
+- CommandResult completion is framing, not semantic authentication success;
+  caller-defined verification remains necessary. An interactive jump requires
+  a distinct exact target prompt and confirmation.
+- Dialog rules deliberately live outside universal vendor behavior. A caller
+  or vendor adapter can define known prompts for a specific operation; no
+  automatic default password answers or confirmation policy.
+- Library API only for now. No secret-bearing CLI flags, no native SSH
+  keyboard-interactive/MFA support, no implicit login or privilege escalation.
+
+Run the shared fixture tests and the read-only local Bash demonstration:
+
+    cargo test --test interactive_dialogs -- --nocapture
+    cargo test --test cucumber -- --tags @dialog
+    cargo run --example dialog_lab
+
+The live example uses a fake token, not an actual credential, and verifies a
+subsequent whoami on the same connection. It needs RC_LAB_KEY and the verified
+RC_LAB_LINUX_FP already used for concurrent and persistent examples.
+
+
+## Release hardening (0.12.0)
+
+The release candidate adds centralized connection validation, canonical
+OpenSSH SHA256 fingerprint checks, checked deadlines, a bounded SSH startup
+queue, and fail-closed regression scenarios. Prompt identities are canonical
+when built directly or learned by discovery. Invalid reconnect settings are
+rejected before removing the original session.
+
+For automation expecting a nonzero CLI exit status on a known device-level
+error, opt in with `--execute <vendor> --strict-device-errors`. Default CLI
+behavior remains compatible with earlier diagnostic and BDD contracts.
+Sensitive dialog capture suppression, explicit lifecycle management and
+vendor-specific behavior remain unchanged.
+
+- [Public API and security contract](docs/api-contract.md)
+- [Release checklist](docs/release-checklist.md)
+
+Refresh the tracked lockfile for the new version, then run the offline gate:
+
+    cargo check --all-targets
+    bash scripts/release-check.sh
+
+This checks locked dependencies, all targets, native/embedded SSH/BDD tests,
+doc examples, API documentation, and the optimized CLI build. The gate
+disables live BDD and transcript attachments, and writes to a new report
+directory (or an explicitly selected empty RC_BDD_ALLURE_DIR). Test metadata
+and command diagnostics may still contain information; inspect before sharing.
+
+GitHub Actions runs the same gate on main, feature branches, tags and pull
+requests on Ubuntu x86_64. The local ARM64 live lab remains a separate release
+requirement. This is CI configuration, not a claim that the hosted run has
+already succeeded. The crate is explicitly private (publish = false).
+No automatic publication or deployment is configured.

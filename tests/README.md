@@ -359,3 +359,30 @@ context preservation, pager and framed vendor rejection. The fixture
 emulates nested CLI changes, not actual nested OpenSSH. For the live lab
 use `cargo run --example persistent_lab` with the same environment variables
 as the concurrent example. Run direct Zebra-RS and RC-106 regressions too.
+
+
+## Interactive dialogs (0.11.0)
+
+`cargo test --test interactive_dialogs -- --nocapture` and
+`cargo test --test cucumber -- --tags @dialog` run the same embedded SSH
+contracts (RC-130–140). Each owns a fresh ephemeral SSH connection. The mock
+deliberately echoes a dummy secret to verify that sensitive results contain
+no transcript. Wrong-order, missing, repeated and unknown challenges do not
+authorize extra replies; failed sessions cannot be reused. No actual
+credentials or external routers are required. The opt-in `dialog_lab` example
+runs a harmless Bash read sequence on the Linux lab.
+
+
+## Release hardening (0.12.0)
+
+`cargo test --test release_contract -- --nocapture` and
+`cargo test --test cucumber -- --tags @release` exercise RC-150–156.
+The complete offline suite now targets 100 scenarios. The same tests check
+local configuration validation before I/O, deadline overflow, early shell
+data, capture overflow, strict CLI error status, canonical prompt identity,
+and validation before destructive reconnect. A transport unit test bounds
+startup bytes and event count. Rustdoc checks the public construction API.
+
+`bash scripts/release-check.sh` isolates the offline run. Set
+`RC_BDD_ALLURE_DIR` to an empty directory for a separate report and
+`RC_BDD_NO_TRANSCRIPTS=1` to omit CLI attachments from any BDD invocation.

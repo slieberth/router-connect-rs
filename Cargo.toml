@@ -1,8 +1,10 @@
 [package]
 name = "router-connect-rs"
-version = "0.10.0"
+version = "0.12.0"
 edition = "2024"
-description = "Async network device CLI transport prototype"
+description = "Asynchronous multi-vendor network CLI automation"
+repository = "https://github.com/slieberth/router-connect-rs"
+publish = false
 
 [dependencies]
 anyhow = "1"

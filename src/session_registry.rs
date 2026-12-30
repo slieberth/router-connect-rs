@@ -1,7 +1,7 @@
 //! Explicit, named persistent SSH sessions. No implicit credential cache,
 //! background reconnect, shared PTY, or automatic access to another device.
 use crate::{
-    AuthMethod, CliMode, CliTransport, CommandOptions, CompletionMode, ConnectConfig,
+    DialogPlan, DialogResult, DialogTransitionResult, AuthMethod, CliMode, CliTransport, CommandOptions, CompletionMode, ConnectConfig,
     DiscoveryOptions, EchoCapture, EchoLayout, EchoPolicy, JumpPlan, ModeTransitionResult,
     PagerOptions, PreparationOptions, PreparationReport, Prompt, SessionCommandRecord,
     SessionState, VendorDriver, VendorSession, validate_transition_options,
@@ -69,8 +69,7 @@ impl SessionRegistry {
     fn validate_open(&self, id: &str, config: &ConnectConfig, discovery: DiscoveryOptions) -> Result<()> {
         ensure!(!id.trim().is_empty(), "session ID must not be empty");
         let now = Instant::now();
-        ensure!(!config.connect_timeout.is_zero() && now.checked_add(config.connect_timeout).is_some(),
-            "invalid connect timeout");
+        config.validate()?;
         ensure!(!discovery.quiet_period.is_zero() && discovery.timeout > discovery.quiet_period
             && now.checked_add(discovery.timeout).is_some(), "invalid discovery timing");
         Ok(())
@@ -133,6 +132,24 @@ impl SessionRegistry {
         let result = result?;
         let device_error = entry.session.command_error(&result);
         Ok(SessionCommandRecord { command: command.into(), result, device_error })
+    }
+
+    /// A dialog owns the same per-session lock for its entire lifetime.
+    pub async fn execute_dialog(&self, id: &str, command: &str, options: CommandOptions,
+        plan: &DialogPlan) -> Result<DialogResult> {
+        let mut entry = self.ready(id).await?;
+        let result = entry.session.execute_dialog(command, options, plan).await;
+        entry.last_used = Instant::now();
+        result
+    }
+
+    pub async fn enter_context_dialog(&self, id: &str, plan: JumpPlan<'static>,
+        options: CommandOptions, dialog: &DialogPlan) -> Result<DialogTransitionResult> {
+        validate_transition_options(options)?;
+        let mut entry = self.ready(id).await?;
+        let result = entry.session.enter_context_dialog(plan, options, dialog).await;
+        entry.last_used = Instant::now();
+        result
     }
 
     /// Explicit caller-approved read-only command as a liveness check.

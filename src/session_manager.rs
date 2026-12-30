@@ -219,8 +219,8 @@ async fn run_one(job: SessionJob<'_>, cancellation: &BatchCancellation, cleanup:
             return report;
         }
     };
-    if connect.connect_timeout.is_zero() || started.checked_add(connect.connect_timeout).is_none() {
-        report.failure(anyhow::anyhow!("invalid connection timeout"));
+    if let Err(error) = connect.validate() {
+        report.failure(error);
         report.elapsed = started.elapsed();
         return report;
     }

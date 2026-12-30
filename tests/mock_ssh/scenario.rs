@@ -7,7 +7,7 @@ pub(super) struct Chunk {
     pub data: Vec<u8>,
 }
 
-fn chunk(ms: u64, data: impl Into<Vec<u8>>) -> Chunk {
+pub(super) fn chunk(ms: u64, data: impl Into<Vec<u8>>) -> Chunk {
     Chunk { delay: Duration::from_millis(ms), data: data.into() }
 }
 

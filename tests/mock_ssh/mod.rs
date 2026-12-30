@@ -15,12 +15,12 @@ use uuid::Uuid;
 pub use scenario::PROMPT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MockVendor { Linux, Eos, Ios, Junos, Frr, Sonic, EosRejected, EosConfig, EosTimeout, ZebraRs, ZebraRsModeRejected, ZebraRsModeUnstable, ZebraRsModeWrongHost, Jump }
+pub enum MockVendor { Linux, EarlyShellData, Eos, Ios, Junos, Frr, Sonic, EosRejected, EosConfig, EosTimeout, ZebraRs, ZebraRsModeRejected, ZebraRsModeUnstable, ZebraRsModeWrongHost, Jump }
 
 impl MockVendor {
     fn prompt(self) -> &'static str {
         match self {
-            Self::Linux | Self::Jump => PROMPT,
+            Self::Linux | Self::EarlyShellData | Self::Jump => PROMPT,
             Self::Eos | Self::EosRejected | Self::EosTimeout => "edge01#",
             Self::EosConfig => "edge01(config)#",
             Self::Ios => "ios01#",
@@ -86,6 +86,7 @@ impl MockServer {
             commands: commands.clone(),
             pager_inputs: pager_inputs.clone(),
             pager_page: None,
+            dialog: None,
         };
 
         // One independent connection per scenario. Binding precedes returning
@@ -165,6 +166,7 @@ struct MockHandler {
     commands: Arc<Mutex<Vec<String>>>,
     pager_inputs: Arc<Mutex<Vec<u8>>>,
     pager_page: Option<u8>,
+    dialog: Option<u8>,
 }
 
 impl Drop for MockHandler {
@@ -207,8 +209,14 @@ impl server::Handler for MockHandler {
     async fn shell_request(&mut self, channel: ChannelId, session: &mut Session) -> Result<(), Self::Error> {
         if self.channel == Some(channel) && self.pty && !self.shell {
             self.shell = true;
-            session.channel_success(channel)?;
-            session.data(channel, format!("Mock SSH ready\r\n{} ", self.prompt).into_bytes())?;
+            let banner = format!("Mock SSH ready\r\n{} ", self.prompt).into_bytes();
+            if self.vendor == MockVendor::EarlyShellData {
+                session.data(channel, banner)?;
+                session.channel_success(channel)?;
+            } else {
+                session.channel_success(channel)?;
+                session.data(channel, banner)?;
+            }
         } else { session.channel_failure(channel)?; }
         Ok(())
     }
@@ -239,6 +247,69 @@ impl server::Handler for MockHandler {
         while self.input.first().is_some_and(|b| *b == b'\r' || *b == b'\n') { self.input.remove(0); }
         // Phase 1 fixture supports one in-flight command. Never reorder writes.
         if self.response.as_ref().is_some_and(|task| !task.is_finished()) { return Err(russh::Error::Disconnect); }
+        // A separate state machine accepts only explicit dialog answers.
+        // Never put dialog input in the mock command log.
+        let dialog_chunks = if let Some(stage) = self.dialog.take() {
+            use scenario::chunk;
+            Some(match (stage, command.as_str()) {
+                (1, "yes") => {
+                    self.dialog = Some(2);
+                    vec![chunk(0, b"yes\r\nPass".to_vec()), chunk(20, b"word: ".to_vec())]
+                }
+                (2, "demo-token") => vec![chunk(0, format!("demo-token\r\nOK\r\n{} ", self.prompt).into_bytes())],
+                (5, "yes") => vec![chunk(0, format!("yes\r\nOK\r\n{} ", self.prompt).into_bytes())],
+                (3, "demo-token") => {
+                    self.prompt = "zebra-lab>";
+                    vec![chunk(0, b"\r\nzebra-lab>".to_vec())]
+                }
+                (4, _) => {
+                    self.dialog = Some(4);
+                    vec![chunk(0, b"\r\nPassword: ".to_vec())]
+                }
+                _ => return Err(russh::Error::Disconnect),
+            })
+        } else {
+            use scenario::chunk;
+            match command.as_str() {
+                "dialog sequence" => {
+                    self.dialog = Some(1);
+                    Some(vec![chunk(0, b"dialog sequence\r\nCon".to_vec()), chunk(20, b"firm? ".to_vec())])
+                }
+                "dialog public" => {
+                    self.dialog = Some(5);
+                    Some(vec![chunk(0, b"dialog public\r\nConfirm? ".to_vec())])
+                }
+                "dialog repeat" => {
+                    self.dialog = Some(4);
+                    Some(vec![chunk(0, b"dialog repeat\r\nPassword: ".to_vec())])
+                }
+                "dialog wrong order" => {
+                    self.dialog = Some(2);
+                    Some(vec![chunk(0, b"dialog wrong order\r\nPassword: ".to_vec())])
+                }
+                "dialog noecho" => {
+                    self.dialog = Some(2);
+                    Some(vec![chunk(0, b"WRONG\r\nPassword: ".to_vec())])
+                }
+                "dialog missing" => Some(vec![chunk(0, format!("dialog missing\r\nPassword: \r\n{} ", self.prompt).into_bytes())]),
+                "dialog unknown" => Some(vec![chunk(0, b"dialog unknown\r\nOther question? ".to_vec())]),
+                "jump dialog" => {
+                    self.dialog = Some(3);
+                    Some(vec![chunk(0, b"jump dialog\r\nPass".to_vec()), chunk(20, b"word: ".to_vec())])
+                }
+                _ => None,
+            }
+        };
+        if let Some(chunks) = dialog_chunks {
+            let handle = session.handle();
+            self.response = Some(tokio::spawn(async move {
+                for chunk in chunks {
+                    sleep(chunk.delay).await;
+                    if handle.data(channel, chunk.data).await.is_err() { break; }
+                }
+            }));
+            return Ok(());
+        }
         // Scripted interactive context changes; no nested real SSH process.
         self.prompt = match (self.vendor, command.as_str()) {
             (MockVendor::Jump, "jump zebra") => "zebra-lab>",

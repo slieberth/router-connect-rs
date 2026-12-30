@@ -87,6 +87,9 @@ struct Args {
     /// Discover a prompt, execute one command, and verify/remove its echo.
     #[arg(long, value_enum, requires = "command", conflicts_with = "discover_prompt")]
     verify_echo: Option<PromptDriver>,
+    /// Fail the process on a driver-recognized device CLI error after safe cleanup.
+    #[arg(long, requires = "execute")]
+    strict_device_errors: bool,
     /// Execute a command with the selected prompt profile and completion policy.
     #[arg(long, value_enum, requires = "command", conflicts_with = "discover_prompt")]
     execute: Option<PromptDriver>,
@@ -169,7 +172,7 @@ enum End { Idle, Closed }
 /// Diagnostic only. Silence is not proof of command completion.
 async fn collect(cli: &mut CliTransport, overall: Duration, idle: Duration)
     -> Result<(Vec<u8>, End)> {
-    let deadline = Instant::now() + overall;
+    let deadline = Instant::now().checked_add(overall).ok_or_else(|| anyhow::anyhow!("read deadline overflow"))?;
     let mut buffer = Vec::new();
     let mut saw_data = false;
     loop {
@@ -326,6 +329,12 @@ async fn main() -> Result<()> {
             },
         })
     } else { None };
+    let config = ConnectConfig {
+        host: args.host, port: args.port, username: args.username,
+        host_fingerprints: args.fingerprint, connect_timeout: limit,
+        terminal: args.terminal, columns: args.columns, rows: args.rows,
+    };
+    config.validate()?; // before asking for any credential
     let auth = match args.key {
         Some(path) => AuthMethod::PrivateKey {
             path,
@@ -337,11 +346,7 @@ async fn main() -> Result<()> {
         },
         None => AuthMethod::Password(rpassword::prompt_password("SSH password: ")?),
     };
-    let mut cli = CliTransport::connect_with_auth(ConnectConfig {
-        host: args.host, port: args.port, username: args.username,
-        host_fingerprints: args.fingerprint, connect_timeout: limit,
-        terminal: args.terminal, columns: args.columns, rows: args.rows,
-    }, auth).await?;
+    let mut cli = CliTransport::connect_with_auth(config, auth).await?;
     eprintln!("SSH authenticated; PTY and shell accepted.");
 
     let run: Result<()> = async {
@@ -415,7 +420,8 @@ async fn main() -> Result<()> {
             println!("Elapsed: {} ms", outcome.elapsed().as_millis());
             println!("--- command payload ({} raw bytes) ---\n{}",
                 outcome.raw().len(), visible(outcome.output().as_bytes()));
-            if let Some(error) = session.command_error(&outcome) {
+            let device_error = session.command_error(&outcome);
+            if let Some(error) = &device_error {
                 eprintln!("Device CLI error: {}", visible(error.as_bytes()));
             }
             if let Some(error) = outcome.error() {
@@ -433,6 +439,7 @@ async fn main() -> Result<()> {
                 print_context_transition(&report, &session);
                 ensure!(report.confirmed(), "return context not confirmed");
             }
+            ensure!(!args.strict_device_errors || device_error.is_none(), "device CLI rejected command");
             return Ok(());
         }
 

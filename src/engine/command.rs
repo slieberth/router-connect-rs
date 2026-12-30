@@ -7,6 +7,7 @@ use crate::{
     EchoPolicy, EchoStatus, Prompt, PromptTracker, DiscoveryOptions, ProbeNewline,
     vendors::PromptProfile, PagerAction, PagerOptions, PagerProfile, PagerStats,
     ModeTransitionPlan, ModeTransitionResult, TransitionOutcome, validate_transition_options, prompt_candidate,
+    DialogPlan, DialogResult,
 };
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
@@ -35,6 +36,8 @@ pub enum CompletionReason {
     CaptureError,
     PagerLimitExceeded,
     TransitionRejected,
+    DialogIncomplete,
+    DialogUnexpected,
 }
 
 impl CompletionReason {
@@ -86,6 +89,9 @@ impl Default for CommandOptions {
 impl CommandOptions {
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.timeout.is_zero(), "command timeout must be positive");
+        ensure!(Instant::now().checked_add(self.timeout).is_some(), "command deadline overflow");
+        ensure!(self.limits.max_raw_bytes > 0 && self.limits.max_line_columns > 0
+            && self.limits.max_text_bytes > 0, "command capture limits must be positive");
         ensure!(self.echo_policy == EchoPolicy::Disabled || !self.echo_timeout.is_zero(),
             "echo timeout must be positive");
         if self.mode == CompletionMode::Timing {
@@ -111,6 +117,7 @@ pub struct CommandResult {
     session_state: SessionState,
     error: Option<String>,
     pager_stats: PagerStats,
+    dialog_responses: usize,
 }
 
 impl CommandResult {
@@ -124,6 +131,7 @@ impl CommandResult {
     pub fn session_state(&self) -> SessionState { self.session_state }
     pub fn error(&self) -> Option<&str> { self.error.as_deref() }
     pub fn pager_stats(&self) -> PagerStats { self.pager_stats }
+    pub(crate) fn dialog_responses(&self) -> usize { self.dialog_responses }
     pub fn raw(&self) -> &[u8] { self.capture.raw() }
     pub fn terminal(&self) -> &TerminalParser { self.capture.terminal() }
     pub fn normalized(&self) -> String { self.capture.terminal().text() }
@@ -215,28 +223,42 @@ impl<'a> CommandSession<'a> {
     /// Once the send is attempted, completion and I/O failures are represented
     /// as a structured result and retained capture. No implicit retries.
     pub async fn execute(&mut self, command: &str, options: CommandOptions) -> Result<CommandResult> {
-        self.execute_inner(command, options, None, None).await
+        self.execute_inner(command, options, None, None, None).await
     }
 
     /// Opt-in pager interaction for an explicitly selected profile.
     pub async fn execute_paged(&mut self, command: &str, options: CommandOptions,
         profile: &dyn PagerProfile, pager: PagerOptions) -> Result<CommandResult> {
         pager.validate(options)?;
-        self.execute_inner(command, options, Some((profile, pager)), None).await
+        self.execute_inner(command, options, Some((profile, pager)), None, None).await
+    }
+
+    /// Execute an exact ordered dialog. Sensitive plans return metadata only.
+    pub async fn execute_dialog(&mut self, command: &str, options: CommandOptions,
+        plan: &DialogPlan) -> Result<DialogResult> {
+        plan.validate(options, self.prompt.text(), self.prompt.text())?;
+        let result = self.execute_inner(command, options, None, None, Some(plan)).await?;
+        Ok(DialogResult::from_command(result, plan))
     }
 
     /// Execute a vendor-approved, explicit transition. Do not send a blank
     /// probe on an old/unexpected prompt or while a command is still running.
     pub(crate) async fn transition(&mut self, plan: ModeTransitionPlan,
         profile: &dyn PromptProfile, options: CommandOptions) -> Result<ModeTransitionResult> {
+        self.transition_inner(plan, profile, options, None).await
+    }
+
+    pub(crate) async fn transition_inner(&mut self, plan: ModeTransitionPlan,
+        profile: &dyn PromptProfile, options: CommandOptions, dialog: Option<&DialogPlan>) -> Result<ModeTransitionResult> {
         validate_transition_options(options)?;
+        if let Some(dialog) = dialog { dialog.validate(options, self.prompt.text(), plan.expected.text())?; }
         ensure!(self.state == SessionState::Ready, "command session is not ready");
         ensure!(plan.expected != self.prompt, "mode transition requires a different exact prompt");
         ensure!(Prompt::candidate(plan.expected.text(), profile).as_ref() == Some(&plan.expected),
             "invalid expected transition prompt");
         let previous = self.prompt.clone();
         let deadline = Instant::now().checked_add(options.timeout).context("transition deadline overflow")?;
-        let command = self.execute_inner(&plan.command, options, None, Some((&plan.expected, deadline))).await?;
+        let command = self.execute_inner(&plan.command, options, None, Some((&plan.expected, deadline)), dialog).await?;
         let mut report = ModeTransitionResult {
             previous, expected: plan.expected, command, confirmation: None,
             outcome: TransitionOutcome::CommandFailed, session_state: self.state, error: None,
@@ -302,7 +324,8 @@ impl<'a> CommandSession<'a> {
     }
 
     async fn execute_inner(&mut self, command: &str, options: CommandOptions,
-        pager: Option<(&dyn PagerProfile, PagerOptions)>, transition: Option<(&Prompt, Instant)>) -> Result<CommandResult> {
+        pager: Option<(&dyn PagerProfile, PagerOptions)>, transition: Option<(&Prompt, Instant)>,
+        dialog: Option<&DialogPlan>) -> Result<CommandResult> {
         ensure!(self.state == SessionState::Ready, "command session is not ready; reconnect or resynchronize explicitly");
         options.validate()?;
         let layout = if options.accept_prompt_prefix {
@@ -324,6 +347,8 @@ impl<'a> CommandSession<'a> {
         let mut pager_stats = PagerStats::default();
         // One response per newly received marker, even across read timeouts.
         let mut pager_watermark = 0usize;
+        let mut dialog_watermark = 0usize;
+        let mut dialog_responses = 0usize;
         let mut error = None;
         let mut reason = if let Err(e) = self.transport.write(&wire, deadline.saturating_duration_since(Instant::now())).await {
             error = Some(e.to_string());
@@ -361,6 +386,40 @@ impl<'a> CommandSession<'a> {
                             }
                             wake_at = wake_at.min(now + (options.prompt_quiet - elapsed)
                                 .min(deadline.saturating_duration_since(now)));
+                        }
+                        // Dialogs and pager operation are mutually exclusive.
+                        // A quiet exact active line may authorize only the next
+                        // explicit response, and only after fresh received bytes.
+                        if let Some(plan) = dialog {
+                            if matched && dialog_responses != plan.steps.len() && elapsed >= options.prompt_quiet {
+                                break CompletionReason::DialogIncomplete;
+                            }
+                            if !matched && capture.status() == EchoStatus::Verified
+                                && !capture.terminal().has_pending_input()
+                                && capture.raw().len() > dialog_watermark {
+                                let line = capture.terminal().current_line();
+                                if let Some(index) = plan.steps.iter().position(|step| step.prompt == line) {
+                                    if elapsed >= plan.quiet {
+                                        if index != dialog_responses {
+                                            break CompletionReason::DialogUnexpected;
+                                        }
+                                        dialog_watermark = capture.raw().len();
+                                        let mut bytes = plan.steps[index].response.as_bytes().to_vec();
+                                        bytes.extend_from_slice(options.newline.bytes());
+                                        let remaining = deadline.saturating_duration_since(Instant::now());
+                                        if remaining.is_zero() { break CompletionReason::DeadlineExceeded; }
+                                        if self.transport.write(&bytes, remaining).await.is_err() {
+                                            error = Some("dialog response write failed".into());
+                                            break if Instant::now() >= deadline { CompletionReason::DeadlineExceeded }
+                                                else { CompletionReason::TransportError };
+                                        }
+                                        dialog_responses += 1;
+                                        continue;
+                                    }
+                                    wake_at = wake_at.min(now + (plan.quiet - elapsed)
+                                        .min(deadline.saturating_duration_since(now)));
+                                }
+                            }
                         }
                         // Only a verified echo, a quiet exact vendor marker and
                         // new raw bytes may authorize a pager-control byte.
@@ -457,7 +516,7 @@ impl<'a> CommandSession<'a> {
         }
         Ok(CommandResult {
             capture, reason, elapsed: Instant::now().saturating_duration_since(started),
-            final_prompt, prompt_matched, session_state: self.state, error, pager_stats,
+            final_prompt, prompt_matched, session_state: self.state, error, pager_stats, dialog_responses,
         })
     }
 }

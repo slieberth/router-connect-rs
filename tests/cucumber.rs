@@ -3,6 +3,10 @@ mod mock_ssh;
 mod concurrency;
 #[path = "support/persistent.rs"]
 mod persistent;
+#[path = "support/dialog.rs"]
+mod dialog;
+#[path = "support/release.rs"]
+mod release;
 
 #[path = "fixtures/terminal.rs"]
 mod terminal_fixtures;
@@ -29,6 +33,8 @@ struct BddWorld {
     output: Option<Output>,
     concurrency_result: Option<Result<(), String>>,
     persistent_result: Option<Result<(), String>>,
+    dialog_result: Option<Result<(), String>>,
+    release_result: Option<Result<(), String>>,
     terminal_fixture: Option<&'static terminal_fixtures::Fixture>,
     terminal: Option<TerminalParser>,
     prompt_transport: Option<CliTransport>,
@@ -694,6 +700,50 @@ fn persistent_contract(w: &mut BddWorld) {
     w.check("Then the persistent session contract holds", error.is_empty(), &error);
 }
 
+#[given("the embedded dialog fixture suite")]
+fn dialog_fixture_suite(w: &mut BddWorld) {
+    w.check("Given the embedded dialog fixture suite", w.mock.is_none(), "Dialog scenarios own separate fixtures");
+}
+
+#[when(regex = r#"^I run the dialog case "(.+)"$"#)]
+async fn dialog_case(w: &mut BddWorld, case: String) {
+    let start = allure::now_ms();
+    w.dialog_result = Some(dialog::run_case(&case).await.map_err(|error| error.to_string()));
+    w.record(&format!("When I run dialog case {case}"), start, true, "");
+}
+
+#[then("the dialog contract holds")]
+fn dialog_contract(w: &mut BddWorld) {
+    let error = match w.dialog_result.as_ref() {
+        Some(Ok(())) => String::new(),
+        Some(Err(error)) => error.clone(),
+        None => "Dialog case did not run".into(),
+    };
+    w.check("Then the dialog contract holds", error.is_empty(), &error);
+}
+
+#[given("the embedded release fixture suite")]
+fn release_fixture_suite(w: &mut BddWorld) {
+    w.check("Given the embedded release fixture suite", w.mock.is_none(), "Release scenarios own separate fixtures");
+}
+
+#[when(regex = r#"^I run the release case "(.+)"$"#)]
+async fn release_case(w: &mut BddWorld, case: String) {
+    let start = allure::now_ms();
+    w.release_result = Some(release::run_case(&case).await.map_err(|error| error.to_string()));
+    w.record(&format!("When I run release case {case}"), start, true, "");
+}
+
+#[then("the release contract holds")]
+fn release_contract(w: &mut BddWorld) {
+    let error = match w.release_result.as_ref() {
+        Some(Ok(())) => String::new(),
+        Some(Err(error)) => error.clone(),
+        None => "Release case did not run".into(),
+    };
+    w.check("Then the release contract holds", error.is_empty(), &error);
+}
+
 #[tokio::main]
 async fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -705,7 +755,9 @@ async fn main() {
     let features = root.join(if jump { "tests/features_jump" }
         else if zebra { "tests/features_zebra_rs" }
         else if live { "tests/features" } else { "tests/features/offline" });
-    let reports = root.join("allure-results");
+    let reports = env::var_os("RC_BDD_ALLURE_DIR").map(PathBuf::from)
+        .unwrap_or_else(|| root.join("allure-results"));
+    let include_transcripts = env::var("RC_BDD_NO_TRANSCRIPTS").ok().as_deref() != Some("1");
     fs_ready(&reports);
     BddWorld::cucumber()
         .max_concurrent_scenarios(1)
@@ -732,7 +784,7 @@ async fn main() {
                     feature: &feature.name, scenario: &scenario.name, tags, status,
                     message: if w.failure.is_empty() && status != "passed" {"Scenario did not finish successfully"} else {&w.failure},
                     start: if w.start == 0 {allure::now_ms()} else {w.start},
-                    steps: &w.steps, transcript: w.transcript(),
+                    steps: &w.steps, transcript: if include_transcripts { w.transcript() } else { None },
                 }).expect("Cannot write Allure result");
             }.boxed_local()
         })

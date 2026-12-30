@@ -1,7 +1,7 @@
 //! Vendor-aware session preparation layered on the generic command engine.
 //! No automatic privilege escalation, configuration changes or pager replies.
 use crate::{
-    CommandOptions, CommandResult, CommandSession, CompletionMode, CompletionReason,
+    DialogPlan, DialogResult, DialogTransitionResult, CommandOptions, CommandResult, CommandSession, CompletionMode, CompletionReason,
     CliTransport, DiscoveryOptions, EchoPolicy, Prompt, PromptKind, SessionState, PagerOptions, PagerProfile, CliMode, ModeTransitionPlan, ModeTransitionResult,
 };
 use super::{PromptProfile, context::{JumpPlan, MAX_CONTEXT_DEPTH}};
@@ -142,6 +142,19 @@ impl<'a> VendorSession<'a> {
     /// only after echo, exact target prompt, quiet and independent probe.
     pub async fn enter_context(&mut self, plan: JumpPlan<'a>, options: CommandOptions)
         -> Result<ModeTransitionResult> {
+        self.enter_context_inner(plan, options, None).await
+    }
+
+    /// Explicit password or confirmation dialogs on the existing PTY.
+    /// The nested SSH client's host verification remains caller-managed.
+    pub async fn enter_context_dialog(&mut self, plan: JumpPlan<'a>, options: CommandOptions,
+        dialog: &DialogPlan) -> Result<DialogTransitionResult> {
+        let report = self.enter_context_inner(plan, options, Some(dialog)).await?;
+        Ok(DialogTransitionResult::from_transition(report, dialog))
+    }
+
+    async fn enter_context_inner(&mut self, plan: JumpPlan<'a>, options: CommandOptions,
+        dialog: Option<&DialogPlan>) -> Result<ModeTransitionResult> {
         ensure!(self.state() == SessionState::Ready, "context session is not ready");
         ensure!(self.context_depth() < MAX_CONTEXT_DEPTH, "maximum context depth exceeded");
         ensure!(self.prompt().text() != plan.expected.text()
@@ -154,9 +167,9 @@ impl<'a> VendorSession<'a> {
             entered: plan.expected.clone(),
             return_command: plan.return_command,
         };
-        let report = self.session.transition(
+        let report = self.session.transition_inner(
             ModeTransitionPlan { command: plan.command, expected: plan.expected },
-            plan.driver.prompt_profile(), options).await?;
+            plan.driver.prompt_profile(), options, dialog).await?;
         if report.confirmed() {
             self.parents.push(parent);
             self.driver = plan.driver;
@@ -239,6 +252,12 @@ impl<'a> VendorSession<'a> {
         ensure!(self.preparation != PreparationState::Failed, "vendor preparation failed; reconnect before executing commands");
         let profile = self.driver.pager_profile().ok_or_else(|| anyhow::anyhow!("vendor has no verified pager profile"))?;
         self.session.execute_paged(command, options, profile, pager).await
+    }
+
+    pub async fn execute_dialog(&mut self, command: &str, options: CommandOptions,
+        plan: &DialogPlan) -> Result<DialogResult> {
+        ensure!(self.state() == SessionState::Ready, "vendor session is not ready");
+        self.session.execute_dialog(command, options, plan).await
     }
 
     pub async fn execute(&mut self, command: &str, options: CommandOptions) -> Result<CommandResult> {
