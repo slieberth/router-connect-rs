@@ -513,6 +513,38 @@ fn payload_prefix(w: &mut BddWorld, prefix: String) {
     w.check("Then command payload contains expected prefix", found, "Payload prefix missing");
 }
 
+#[when(regex = r#"^I execute paged Zebra-RS command "(.+)" with (\d+) PTY rows and max (\d+) advances$"#)]
+async fn execute_paged_zebra(w: &mut BddWorld, command: String, rows: u32, max: u32) {
+    let live = w.mock.is_none();
+    assert!(matches!(rows, 5 | 80));
+    assert!(command == "show ip route" || (!live && matches!(command.as_str(), "show literal-colon" | "show auto-end")));
+    assert!(!live || env::var("RC_BDD_ZEBRA_RS").ok().as_deref() == Some("1"));
+    let mut args = w.ssh_args(w.key.as_ref().unwrap(), w.fingerprint.as_deref().unwrap());
+    if live { args.extend(cli_args(&["--port", "2222"])); }
+    let columns = if rows == 5 { "80" } else { "200" };
+    args.extend(cli_args(&["--execute", "zebra-rs", "--completion", "hybrid", "--pager",
+        "--pager-max-advances", &max.to_string(), "--command", &command,
+        "--columns", columns, "--rows", &rows.to_string(), "--timeout", "8"]));
+    w.command = Some(command.clone());
+    invoke(w, &format!("When I execute paged Zebra-RS command {command}"), args).await;
+}
+
+#[then(regex = r#"^pager sent (\d+) spaces and (\d+) quits$"#)]
+fn pager_input_count(w: &mut BddWorld, spaces: usize, quits: usize) {
+    let mut expected = vec![b' '; spaces];
+    expected.extend(vec![b'q'; quits]);
+    let observed = w.mock.as_ref().expect("Mock required").pager_inputs();
+    w.check("Then only expected pager bytes were sent", observed == expected, "Unexpected pager bytes");
+}
+
+#[then(regex = r#"^pager advanced at least (\d+) times$"#)]
+fn pager_advanced(w: &mut BddWorld, minimum: u32) {
+    let stdout = w.stdout();
+    let count = stdout.lines().find_map(|line| line.strip_prefix("Pager advances: "))
+        .and_then(|n| n.parse::<u32>().ok());
+    w.check("Then pager advanced", count.is_some_and(|n| n >= minimum), "Pager did not advance");
+}
+
 #[tokio::main]
 async fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));

@@ -87,7 +87,12 @@ pub(super) fn vendor_response(
     if vendor == ZebraRs {
         match command {
             "show ip route" if rows <= 5 => {
-                return Some(vec![chunk(0, b"show ip route\r\nCodes: K - kernel\r\n:".to_vec())]);
+                return Some(vec![
+                    chunk(0, b"show ip route\r\n\x1b[?2004l\r\x1b[?1h".to_vec()),
+                    chunk(20, b"\x1b=\rCodes: K - kernel\r\nPAGE ONE\r\n:".to_vec()),
+                    chunk(20, b"\x1b[".to_vec()),
+                    chunk(20, b"K".to_vec()),
+                ]);
             }
             "show ip route" => {
                 return Some(vec![
@@ -95,6 +100,18 @@ pub(super) fn vendor_response(
                     chunk(20, b"route\r\nCodes: K - kernel\r\n".to_vec()),
                     chunk(20, b"K  *> 0.0.0.0/0 via 172.17.0.1\r\n".to_vec()),
                     chunk(20, format!("{prompt}").into_bytes()),
+                ]);
+            }
+            "show auto-end" => {
+                return Some(vec![
+                    chunk(0, b"show auto-end\r\n\x1b[?1h\x1b=DATA\r\n\x1b[7m(END)\x1b[m\x1b[K".to_vec()),
+                    chunk(50, format!("\r\x1b[K\x1b[?1l\x1b>{prompt}").into_bytes()),
+                ]);
+            }
+            "show literal-colon" => {
+                return Some(vec![
+                    chunk(0, b"show literal-colon\r\nORDINARY OUTPUT\r\n:\x1b[K".to_vec()),
+                    chunk(650, format!("\r\nAFTER COLON\r\n{prompt}").into_bytes()),
                 ]);
             }
             "show invalid-command" => {
@@ -135,4 +152,24 @@ pub(super) fn vendor_response(
         return Some(vec![chunk(0, format!("{command}\r\nTerminal width set\r\n{prompt} ").into_bytes())]);
     }
     None
+}
+
+/// Byte-for-byte pager clearing and final mode exit follow the observed trace.
+/// The line content is deterministic, not a reconstruction of live routes.
+pub(super) fn pager_response(page: u8, input: &[u8], prompt: &str) -> Option<(Option<u8>, Vec<Chunk>)> {
+    if input.len() != 1 { return None; }
+    match (page, input[0]) {
+        (1, b' ') => Some((Some(2), vec![
+            chunk(0, b"\r\x1b[KPAGE TWO\r\n:".to_vec()),
+            chunk(20, b"\x1b[K".to_vec()),
+        ])),
+        (2, b' ') => Some((Some(3), vec![
+            chunk(0, b"\r\x1b[KPAGE THREE\r\n\x1b[7m(EN".to_vec()),
+            chunk(20, b"D)\x1b[m\x1b[K".to_vec()),
+        ])),
+        (3, b'q') => Some((None, vec![
+            chunk(0, format!("\r\x1b[K\x1b[?1l\x1b>\x1b[?2004h{prompt}").into_bytes()),
+        ])),
+        _ => None,
+    }
 }

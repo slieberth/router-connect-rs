@@ -40,6 +40,7 @@ pub struct MockServer {
     stop: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<()>>,
     commands: Arc<Mutex<Vec<String>>>,
+    pager_inputs: Arc<Mutex<Vec<u8>>>,
 }
 
 impl MockServer {
@@ -67,6 +68,7 @@ impl MockServer {
         let addr = listener.local_addr()?;
         let (stop, mut shutdown) = oneshot::channel::<()>();
         let commands = Arc::new(Mutex::new(Vec::new()));
+        let pager_inputs = Arc::new(Mutex::new(Vec::new()));
         let handler = MockHandler {
             allowed_key,
             password: password.clone(),
@@ -81,6 +83,8 @@ impl MockServer {
             paging_off: false,
             width: None,
             commands: commands.clone(),
+            pager_inputs: pager_inputs.clone(),
+            pager_page: None,
         };
 
         // One independent connection per scenario. Binding precedes returning
@@ -107,7 +111,7 @@ impl MockServer {
                 }
             }
         });
-        Ok(Self { addr, fingerprint, password, client_key: key_file, stop: Some(stop), task: Some(task), commands })
+        Ok(Self { addr, fingerprint, password, client_key: key_file, stop: Some(stop), task: Some(task), commands, pager_inputs })
     }
 
     pub fn port(&self) -> u16 { self.addr.port() }
@@ -115,6 +119,7 @@ impl MockServer {
     pub fn key_path(&self) -> &Path { self.client_key.path() }
     pub fn password(&self) -> &str { &self.password }
     pub fn commands(&self) -> Vec<String> { self.commands.lock().unwrap().clone() }
+    pub fn pager_inputs(&self) -> Vec<u8> { self.pager_inputs.lock().unwrap().clone() }
 
     pub async fn stop(mut self) -> Result<()> {
         if let Some(stop) = self.stop.take() { let _ = stop.send(()); }
@@ -152,6 +157,8 @@ struct MockHandler {
     paging_off: bool,
     width: Option<u16>,
     commands: Arc<Mutex<Vec<String>>>,
+    pager_inputs: Arc<Mutex<Vec<u8>>>,
+    pager_page: Option<u8>,
 }
 
 impl Drop for MockHandler {
@@ -202,6 +209,22 @@ impl server::Handler for MockHandler {
 
     async fn data(&mut self, channel: ChannelId, data: &[u8], session: &mut Session) -> Result<(), Self::Error> {
         if !self.shell || self.channel != Some(channel) { return Ok(()); }
+        if let Some(page) = self.pager_page {
+            self.pager_inputs.lock().unwrap().extend_from_slice(data);
+            if self.response.as_ref().is_some_and(|task| !task.is_finished()) { return Err(russh::Error::Disconnect); }
+            let Some((next, chunks)) = scenario::pager_response(page, data, self.prompt) else {
+                return Err(russh::Error::Disconnect);
+            };
+            self.pager_page = next;
+            let handle = session.handle();
+            self.response = Some(tokio::spawn(async move {
+                for chunk in chunks {
+                    sleep(chunk.delay).await;
+                    if handle.data(channel, chunk.data).await.is_err() { break; }
+                }
+            }));
+            return Ok(());
+        }
         if self.input.len().saturating_add(data.len()) > 8192 { return Err(russh::Error::Disconnect); }
         self.input.extend_from_slice(data);
         let Some(end) = self.input.iter().position(|b| *b == b'\n' || *b == b'\r') else { return Ok(()); };
@@ -219,6 +242,9 @@ impl server::Handler for MockHandler {
             _ => self.prompt,
         };
         self.commands.lock().unwrap().push(command.clone());
+        if self.vendor == MockVendor::ZebraRs && command == "show ip route" && self.rows <= 5 {
+            self.pager_page = Some(1);
+        }
         let chunks = scenario::vendor_response(self.vendor, &command, self.prompt, self.rows,
             &mut self.paging_off, &mut self.width)
             .unwrap_or_else(|| scenario::response(&command, self.prompt));

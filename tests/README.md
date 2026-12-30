@@ -198,3 +198,31 @@ trusted fingerprint. Do not combine `RC_BDD_ZEBRA_RS=1` with `RC_BDD_LIVE=1`
 SSH connection and executes only the two approved read-only show commands.
 The 5-row test expects the unmodified pager-enabled lab from v0.6.0 and
 deliberately times out. Do not enable a pager bypass for this baseline suite.
+
+## Pager detection and continuation (0.6.2)
+
+Offline regression:
+
+```bash
+cargo test --test pager
+cargo test --test mock_transport
+cargo test --test cucumber -- --tags @pager
+cargo test
+```
+
+Raw fixture tests feed the observed VT100 markers at every possible two-chunk
+split and byte-by-byte. Native SSH tests check concatenated output, exact
+space/quit bytes, session reuse, advance limit, absolute deadline, ordinary
+colon output and a transient END marker. Five new BDD scenarios cover no-op,
+multi-page transport, the page limit, ordinary colon and transient END.
+
+Live lab (same key/fingerprint variables as v0.6.1):
+
+```bash
+RC_BDD_ZEBRA_RS=1 cargo test --test cucumber -- --tags @pager
+RC_BDD_ZEBRA_RS=1 cargo test --test cucumber -- --tags @zebra_rs
+```
+
+One additional live scenario verifies the whole routing table at five PTY
+rows. The original timeout scenario still runs without `--pager` and is
+expected to fail framing safely. Keep the pager-enabled lab configuration.

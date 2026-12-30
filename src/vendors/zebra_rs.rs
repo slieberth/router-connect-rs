@@ -1,7 +1,7 @@
 //! Native Zebra-RS vty CLI, not the noninteractive FRR compatibility layer.
 use super::{PromptProfile, identifier};
 use super::driver::{PreparationOptions, PreparationStep, VendorDriver, known_error};
-use crate::PromptKind;
+use crate::{PromptKind, PagerProfile, PagerAction, TerminalParser};
 use anyhow::{Result, ensure};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -38,7 +38,38 @@ impl VendorDriver for ZebraRsDriver {
         self.command_error(output)
     }
 
+    fn pager_profile(&self) -> Option<&dyn PagerProfile> { Some(&ZebraRsPager) }
+
     fn command_error(&self, output: &str) -> Option<String> {
         known_error(output, &["% no such command:", "less: command not found"])
+    }
+}
+
+/// Observed Zebra-RS 26.12.4 less protocol with TERM=vt100.
+/// Require both the exact marker bytes and active keypad mode entry.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ZebraRsPager;
+impl PagerProfile for ZebraRsPager {
+    fn action(&self, terminal: &TerminalParser) -> Option<PagerAction> {
+        if terminal.has_pending_input() { return None; }
+        let raw = terminal.raw();
+        let marker = match terminal.current_line().as_str() {
+            ":" if raw.ends_with(b":\x1b[K") => PagerAction::Advance,
+            "(END)" if raw.ends_with(b"\x1b[7m(END)\x1b[m\x1b[K") => PagerAction::Quit,
+            _ => return None,
+        };
+        let enter = b"\x1b[?1h\x1b=";
+        let leave = b"\x1b[?1l";
+        let start = raw.windows(enter.len()).rposition(|w| w == enter)?;
+        let end = raw.windows(leave.len()).rposition(|w| w == leave);
+        let keypad_exit = raw.windows(2).rposition(|w| w == b"\x1b>");
+        if end.is_some_and(|end| end >= start) || keypad_exit.is_some_and(|end| end >= start) {
+            return None;
+        }
+        Some(marker)
+    }
+
+    fn response(&self, action: PagerAction) -> u8 {
+        match action { PagerAction::Advance => b' ', PagerAction::Quit => b'q' }
     }
 }

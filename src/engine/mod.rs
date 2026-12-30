@@ -3,3 +3,4 @@ pub mod terminal;
 pub mod prompt;
 pub mod echo;
 pub mod command;
+pub mod pager;

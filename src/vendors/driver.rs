@@ -2,7 +2,7 @@
 //! No automatic privilege escalation, configuration changes or pager replies.
 use crate::{
     CommandOptions, CommandResult, CommandSession, CompletionMode, CompletionReason,
-    CliTransport, DiscoveryOptions, EchoPolicy, Prompt, PromptKind, SessionState,
+    CliTransport, DiscoveryOptions, EchoPolicy, Prompt, PromptKind, SessionState, PagerOptions, PagerProfile,
 };
 use super::PromptProfile;
 use anyhow::{Result, ensure};
@@ -47,6 +47,7 @@ pub trait VendorDriver: Send + Sync {
     /// Optional conservative application-command error recognition.
     /// A missing match is not proof of device success; framing is independent.
     fn command_error(&self, _output: &str) -> Option<String> { None }
+    fn pager_profile(&self) -> Option<&dyn PagerProfile> { None }
 }
 
 pub(crate) fn require_exec(kind: PromptKind) -> Result<()> {
@@ -163,6 +164,12 @@ impl<'a> VendorSession<'a> {
         } else {
             None
         }
+    }
+
+    pub async fn execute_paged(&mut self, command: &str, options: CommandOptions, pager: PagerOptions) -> Result<CommandResult> {
+        ensure!(self.preparation != PreparationState::Failed, "vendor preparation failed; reconnect before executing commands");
+        let profile = self.driver.pager_profile().ok_or_else(|| anyhow::anyhow!("vendor has no verified pager profile"))?;
+        self.session.execute_paged(command, options, profile, pager).await
     }
 
     pub async fn execute(&mut self, command: &str, options: CommandOptions) -> Result<CommandResult> {

@@ -238,3 +238,26 @@ driver is now selectable as `--execute zebra-rs`. For the new automated
 live scenarios, use the commands in [tests/README.md](../tests/README.md#zebra-rs-driver-and-opt-in-lab-bdd-061).
 The actual v0.6.1 results must be collected on the lab VM. Automatic pager
 handling and mode changes remain separate future milestones.
+
+## Observed VT100 pager interaction and v0.6.2
+
+The recorded native pager uses these byte sequences (ESC written as
+`\x1b`):
+
+- Enter: `\x1b[?1h\x1b=`
+- More: `:\x1b[K` at the active line
+- Next page begins with CR + `\x1b[K` (erase pager marker)
+- Final page: `\x1b[7m(END)\x1b[m\x1b[K`
+- Exit: CR + `\x1b[K\x1b[?1l\x1b>\x1b[?2004h` and the router prompt
+
+The manual trace returned the complete table after two space responses.
+The opt-in driver sends `q` only if END remains quiet, never to an already
+visible router prompt. The terminal transcript does not independently
+establish which key ended the final page. Retest the new automatic path:
+
+```bash
+rc_zebra --execute zebra-rs --completion hybrid --pager \
+    --columns 80 --rows 5 --timeout 15 --command 'show ip route'
+```
+
+The previous timeout behavior without pager opt-in remains a regression case.

@@ -2,7 +2,7 @@ use anyhow::{Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use router_connect_rs::{AuthMethod, CliTransport, ConnectConfig, ReadEvent,
     DiscoveryOptions, ProbeNewline, PromptTracker, EchoCapture, EchoLayout, EchoPolicy, EchoWaitEnd,
-    CommandOptions, CompletionMode, VendorSession, VendorDriver, PreparationOptions,
+    CommandOptions, CompletionMode, VendorSession, VendorDriver, PreparationOptions, PagerOptions,
     vendors::{PromptProfile, linux::LinuxDriver, network_cli::GenericNetworkDriver,
         junos::JunosDriver, eos::EosDriver, ios::IosDriver, frr::FrrDriver, sonic::SonicDriver,
         zebra_rs::ZebraRsDriver}};
@@ -99,6 +99,15 @@ struct Args {
     /// Do not issue CLI-width commands during preparation (PTY width unchanged).
     #[arg(long, requires = "prepare")]
     skip_cli_width: bool,
+    /// Opt in to the selected vendor's verified pager protocol (Zebra-RS vt100).
+    #[arg(long, requires = "execute")]
+    pager: bool,
+    /// Maximum number of pager space responses (default: 32).
+    #[arg(long, requires = "pager")]
+    pager_max_advances: Option<u32>,
+    /// Quiet interval before sending a pager response, in ms (default: 300).
+    #[arg(long, requires = "pager")]
+    pager_quiet_ms: Option<u64>,
     /// Command completion policy (default: hybrid).
     #[arg(long, value_enum, requires = "execute")]
     completion: Option<CompletionArg>,
@@ -230,6 +239,17 @@ async fn main() -> Result<()> {
         ..Default::default()
     };
     if args.execute.is_some() { command_options.validate()?; }
+    let pager_options = if args.pager {
+        ensure!(args.execute.is_some_and(|driver| driver.vendor().pager_profile().is_some()),
+            "vendor has no verified pager profile");
+        ensure!(args.terminal == "vt100", "verified Zebra-RS pager profile requires terminal vt100");
+        let pager = PagerOptions {
+            quiet_period: Duration::from_millis(args.pager_quiet_ms.unwrap_or(300)),
+            max_advances: args.pager_max_advances.unwrap_or(32),
+        };
+        pager.validate(command_options)?;
+        Some(pager)
+    } else { None };
     let preparation_options = if args.prepare {
         ensure!(!matches!(args.execute, Some(PromptDriver::NetworkCli)),
             "select an explicit vendor before session preparation");
@@ -293,8 +313,16 @@ async fn main() -> Result<()> {
                 println!("Preparation steps: {}", report.records.len());
                 ensure!(report.accepted(), "vendor preparation failed: {:?}", report.outcome);
             }
-            let outcome = session.execute(args.command.as_deref().expect("clap requires command"),
-                command_options).await?;
+            let command = args.command.as_deref().expect("clap requires command");
+            let outcome = if let Some(pager) = pager_options {
+                session.execute_paged(command, command_options, pager).await?
+            } else {
+                session.execute(command, command_options).await?
+            };
+            if pager_options.is_some() {
+                println!("Pager advances: {}", outcome.pager_stats().advances);
+                println!("Pager quits: {}", outcome.pager_stats().quits);
+            }
             println!("Completion reason: {:?}", outcome.reason());
             println!("Echo status: {:?}", outcome.echo_status());
             println!("Final prompt matched: {}", outcome.prompt_matched());

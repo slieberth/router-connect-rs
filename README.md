@@ -1,4 +1,4 @@
-# router-connect-rs — v0.6.1
+# router-connect-rs — v0.6.2
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -23,6 +23,7 @@ describes stream framing, not device CLI success or a remote exit status.
 | 0.5.0 | Prompt, timing and hybrid command completion |
 | 0.6.0 | Separate vendor drivers and opt-in session preparation |
 | 0.6.1 | Native Zebra-RS profile, CLI error recognition and opt-in live BDD |
+| 0.6.2 | Opt-in bounded pager continuation for Zebra-RS vt100 |
 
 The default regression suite requires no external router. Manual interoperability
 has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
@@ -61,7 +62,7 @@ Replace the example fingerprint below with the verified value. If the server
 negotiates a different key, verify and supply that key's fingerprint as well
 using another --fingerprint. Never trust a scan of an unverified network
 connection alone. Host certificates, SSH agent, password+MFA and keyboard-interactive
-authentication are not supported in v0.6.1.
+authentication are not supported in v0.6.2.
 
 ## Test 1 — Linux
 
@@ -114,7 +115,6 @@ Validation for this change (on the lab VM):
 
 | Planned version | Scope |
 | --- | --- |
-| 0.6.2 | Pager detection and continuation, following deterministic mock tests |
 | 0.7.0 | CLI mode management and explicit prompt renegotiation |
 | 0.8.0 | Jump-host support and verified session context transitions |
 | 0.9.0 | Concurrent device sessions |
@@ -532,6 +532,49 @@ rc_zebra --execute zebra-rs --completion hybrid --command 'show invalid-command'
 ```
 
 See the [lab guide](docs/zebra-rs-lab.md) and [BDD instructions](tests/README.md)
-for standalone offline testing and the optional real SSH test suite. Pager
-continuation is intentionally not implemented: a blocked pager must still
-produce a bounded timeout rather than guess that a colon is a pager prompt.
+for standalone offline testing and the optional real SSH test suite. The
+opt-in pager continuation added in v0.6.2 is described below. Without opt-in,
+a blocked pager still produces a bounded timeout.
+
+## Pager Detection & Continuation (0.6.2)
+
+```bash
+rc_zebra --execute zebra-rs --completion hybrid --pager \
+    --columns 80 --rows 5 --timeout 15 --command 'show ip route'
+```
+
+This opt-in path uses the observed Zebra-RS 26.12.4 native `vty` / less
+protocol with the VT100 terminal. Vendor-specific recognition and response
+bytes are in `vendors/zebra_rs.rs`; the engine owns timers, limits and
+read/write sequencing. The original non-pager behavior is unchanged.
+
+- Verify command echo, require Hybrid completion, and wait for a complete
+  raw pager signature on the active normalized line followed by silence.
+- Require the observed application cursor/keypad entry and the exact colon
+  plus erase-line sequence, or reverse-video `(END)` plus erase-line sequence.
+  A bare colon, incomplete sequence or marker after mode exit is not enough.
+- Send one space byte for each new continuation marker, never a newline or
+  retransmitted CLI command. If the last-page marker remains quiet, send one
+  `q` byte. If the final router prompt arrives first, send nothing.
+- Preserve the existing absolute command deadline. `--pager-max-advances`
+  (default 32, range 1..1024) bounds space sends; exceeding it produces
+  `PagerLimitExceeded` and NeedsResync. The single final quit is separate.
+  `--pager-quiet-ms` defaults to 300 and must be shorter than the deadline.
+- The raw stream remains intact. In the observed append-and-clear protocol,
+  CR and erase-line clear each marker before the next page, so the existing
+  terminal parser preserves all payload lines without arbitrary text stripping.
+- The CLI reports `Pager advances:` and `Pager quits:`. A completed command
+  still requires the learned final router prompt and its Hybrid quiet window.
+  Limit/deadline/transport failures preserve partial output and prohibit reuse.
+
+The library entry point is `VendorSession::execute_paged(command,
+command_options, PagerOptions::default())`. Custom profiles can implement
+`PagerProfile` for explicitly verified protocols. Only Zebra-RS has a profile
+in this release; the CLI rejects unsupported vendors and non-vt100 terminal
+types. Library calls must also use the verified terminal protocol.
+
+This is not a general full-screen terminal emulator or pager automation for
+other devices. The marker is a conservative heuristic, not cryptographic
+proof: use it only in known idle CLI contexts with safe read-only commands.
+Multi-row repaint, alternate-screen paging and native pager disable remain
+unverified. Automatic mode transitions are still planned for v0.7.0.

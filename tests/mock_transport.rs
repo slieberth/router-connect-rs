@@ -574,3 +574,112 @@ async fn zebra_rs_cli_rejection_does_not_invalidate_a_framed_session() {
     cli.disconnect(Duration::from_secs(5)).await.unwrap();
     server.stop().await.unwrap();
 }
+
+async fn zebra_pager_transport() -> (mock_ssh::MockServer, CliTransport) {
+    let server = mock_ssh::MockServer::start_vendor(mock_ssh::MockVendor::ZebraRs).await.unwrap();
+    let mut settings = config(&server);
+    settings.rows = 5;
+    settings.columns = 80;
+    let cli = CliTransport::connect_with_auth(settings, AuthMethod::PrivateKey {
+        path: server.key_path().to_path_buf(), passphrase: None,
+    }).await.unwrap();
+    (server, cli)
+}
+
+#[tokio::test]
+async fn pager_continuation_and_quit_preserve_payload_and_allow_reuse() {
+    use router_connect_rs::{VendorSession, CompletionMode, CompletionReason, SessionState,
+        PagerOptions, PagerStats, vendors::zebra_rs::ZebraRsDriver};
+    let (server, mut cli) = zebra_pager_transport().await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &ZebraRsDriver, discovery_options()).await.unwrap();
+        let opts = command_options(CompletionMode::Hybrid);
+        let result = session.execute_paged("show ip route", opts, PagerOptions::default()).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::PromptAndIdle);
+        assert_eq!(result.pager_stats(), PagerStats { advances: 2, quits: 1 });
+        assert_eq!(result.output(), "Codes: K - kernel\nPAGE ONE\nPAGE TWO\nPAGE THREE\n");
+        assert_eq!(server.pager_inputs().as_slice(), b"  q");
+        assert_eq!(session.state(), SessionState::Ready);
+        let next = session.execute("show invalid-command", opts).await.unwrap();
+        assert!(session.command_error(&next).is_some());
+        assert_eq!(session.state(), SessionState::Ready);
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pager_limit_keeps_partial_payload_and_needs_resync() {
+    use router_connect_rs::{VendorSession, CompletionMode, CompletionReason, SessionState,
+        PagerOptions, PagerStats, vendors::zebra_rs::ZebraRsDriver};
+    let (server, mut cli) = zebra_pager_transport().await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &ZebraRsDriver, discovery_options()).await.unwrap();
+        let opts = command_options(CompletionMode::Hybrid);
+        let result = session.execute_paged("show ip route", opts,
+            PagerOptions { max_advances: 1, ..Default::default() }).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::PagerLimitExceeded);
+        assert_eq!(result.pager_stats(), PagerStats { advances: 1, quits: 0 });
+        assert!(result.output().contains("PAGE TWO"));
+        assert!(!result.output().contains("PAGE THREE"));
+        assert_eq!(server.pager_inputs().as_slice(), b" ");
+        assert_eq!(session.state(), SessionState::NeedsResync);
+        assert!(session.execute("show ip route", opts).await.is_err());
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pager_does_not_extend_absolute_deadline() {
+    use router_connect_rs::{VendorSession, CommandOptions, CompletionMode, CompletionReason, SessionState,
+        PagerOptions, vendors::zebra_rs::ZebraRsDriver};
+    let (server, mut cli) = zebra_pager_transport().await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &ZebraRsDriver, discovery_options()).await.unwrap();
+        let opts = CommandOptions { timeout: Duration::from_millis(650),
+            ..command_options(CompletionMode::Hybrid) };
+        let result = session.execute_paged("show ip route", opts, PagerOptions::default()).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::DeadlineExceeded);
+        assert!(result.elapsed() < Duration::from_secs(2));
+        assert_eq!(session.state(), SessionState::NeedsResync);
+        assert!(result.pager_stats().advances <= 1);
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn opted_in_pager_does_not_reply_to_ordinary_colon_output() {
+    use router_connect_rs::{VendorSession, CompletionMode, CompletionReason, PagerOptions,
+        PagerStats, vendors::zebra_rs::ZebraRsDriver};
+    let (server, mut cli) = zebra_pager_transport().await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &ZebraRsDriver, discovery_options()).await.unwrap();
+        let result = session.execute_paged("show literal-colon", command_options(CompletionMode::Hybrid),
+            PagerOptions::default()).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::PromptAndIdle);
+        assert_eq!(result.pager_stats(), PagerStats::default());
+        assert_eq!(result.output(), "ORDINARY OUTPUT\n:\nAFTER COLON\n");
+        assert!(server.pager_inputs().is_empty());
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn pager_does_not_send_quit_if_end_marker_is_transient() {
+    use router_connect_rs::{VendorSession, CompletionMode, CompletionReason, PagerOptions,
+        PagerStats, vendors::zebra_rs::ZebraRsDriver};
+    let (server, mut cli) = zebra_pager_transport().await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &ZebraRsDriver, discovery_options()).await.unwrap();
+        let result = session.execute_paged("show auto-end", command_options(CompletionMode::Hybrid),
+            PagerOptions::default()).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::PromptAndIdle);
+        assert_eq!(result.pager_stats(), PagerStats::default());
+        assert_eq!(result.output(), "DATA\n");
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}

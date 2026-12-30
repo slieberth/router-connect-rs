@@ -5,7 +5,7 @@
 use crate::{
     CliTransport, ReadEvent, TerminalLimits, TerminalParser, EchoCapture, EchoLayout,
     EchoPolicy, EchoStatus, Prompt, PromptTracker, DiscoveryOptions, ProbeNewline,
-    vendors::PromptProfile,
+    vendors::PromptProfile, PagerAction, PagerOptions, PagerProfile, PagerStats,
 };
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
@@ -32,6 +32,7 @@ pub enum CompletionReason {
     ChannelClosed,
     TransportError,
     CaptureError,
+    PagerLimitExceeded,
 }
 
 impl CompletionReason {
@@ -107,6 +108,7 @@ pub struct CommandResult {
     prompt_matched: bool,
     session_state: SessionState,
     error: Option<String>,
+    pager_stats: PagerStats,
 }
 
 impl CommandResult {
@@ -119,6 +121,7 @@ impl CommandResult {
     pub fn final_prompt(&self) -> Option<&str> { self.final_prompt.as_deref() }
     pub fn session_state(&self) -> SessionState { self.session_state }
     pub fn error(&self) -> Option<&str> { self.error.as_deref() }
+    pub fn pager_stats(&self) -> PagerStats { self.pager_stats }
     pub fn raw(&self) -> &[u8] { self.capture.raw() }
     pub fn terminal(&self) -> &TerminalParser { self.capture.terminal() }
     pub fn normalized(&self) -> String { self.capture.terminal().text() }
@@ -173,6 +176,18 @@ impl<'a> CommandSession<'a> {
     /// Once the send is attempted, completion and I/O failures are represented
     /// as a structured result and retained capture. No implicit retries.
     pub async fn execute(&mut self, command: &str, options: CommandOptions) -> Result<CommandResult> {
+        self.execute_inner(command, options, None).await
+    }
+
+    /// Opt-in pager interaction for an explicitly selected profile.
+    pub async fn execute_paged(&mut self, command: &str, options: CommandOptions,
+        profile: &dyn PagerProfile, pager: PagerOptions) -> Result<CommandResult> {
+        pager.validate(options)?;
+        self.execute_inner(command, options, Some((profile, pager))).await
+    }
+
+    async fn execute_inner(&mut self, command: &str, options: CommandOptions,
+        pager: Option<(&dyn PagerProfile, PagerOptions)>) -> Result<CommandResult> {
         ensure!(self.state == SessionState::Ready, "command session is not ready; reconnect or resynchronize explicitly");
         options.validate()?;
         let layout = if options.accept_prompt_prefix {
@@ -187,6 +202,9 @@ impl<'a> CommandSession<'a> {
         let mut wire = command.as_bytes().to_vec();
         wire.extend_from_slice(options.newline.bytes());
 
+        let mut pager_stats = PagerStats::default();
+        // One response per newly received marker, even across read timeouts.
+        let mut pager_watermark = 0usize;
         let mut error = None;
         let mut reason = if let Err(e) = self.transport.write(&wire, deadline.saturating_duration_since(Instant::now())).await {
             error = Some(e.to_string());
@@ -215,6 +233,38 @@ impl<'a> CommandSession<'a> {
                     if let Some(last) = last_data {
                         let matched = self.prompt.matches(capture.terminal());
                         let elapsed = now.saturating_duration_since(last);
+                        // Only a verified echo, a quiet exact vendor marker and
+                        // new raw bytes may authorize a pager-control byte.
+                        if !matched && capture.status() == EchoStatus::Verified
+                            && pager_stats.quits == 0 && capture.raw().len() > pager_watermark {
+                            if let Some((profile, settings)) = pager {
+                                if let Some(action) = profile.action(capture.terminal()) {
+                                    if elapsed >= settings.quiet_period {
+                                        if action == PagerAction::Advance && pager_stats.advances >= settings.max_advances {
+                                            error = Some("pager continuation limit exceeded".into());
+                                            break CompletionReason::PagerLimitExceeded;
+                                        }
+                                        pager_watermark = capture.raw().len();
+                                        // Deadline is shared with the command; never reset it.
+                                        let remaining = deadline.saturating_duration_since(Instant::now());
+                                        if remaining.is_zero() { break CompletionReason::DeadlineExceeded; }
+                                        let bytes = [profile.response(action)];
+                                        if let Err(e) = self.transport.write(&bytes, remaining).await {
+                                            error = Some(e.to_string());
+                                            break if Instant::now() >= deadline { CompletionReason::DeadlineExceeded }
+                                                else { CompletionReason::TransportError };
+                                        }
+                                        match action {
+                                            PagerAction::Advance => pager_stats.advances += 1,
+                                            PagerAction::Quit => pager_stats.quits += 1,
+                                        }
+                                        continue;
+                                    }
+                                    wake_at = wake_at.min(now + (settings.quiet_period - elapsed)
+                                        .min(deadline.saturating_duration_since(now)));
+                                }
+                            }
+                        }
                         match options.mode {
                             CompletionMode::Prompt if matched => break CompletionReason::PromptMatched,
                             CompletionMode::Timing => {
@@ -278,7 +328,7 @@ impl<'a> CommandSession<'a> {
         }
         Ok(CommandResult {
             capture, reason, elapsed: Instant::now().saturating_duration_since(started),
-            final_prompt, prompt_matched, session_state: self.state, error,
+            final_prompt, prompt_matched, session_state: self.state, error, pager_stats,
         })
     }
 }
