@@ -230,3 +230,11 @@ Automatic command-engine prompt renegotiation has not yet been implemented.
 
 No new runtime behavior or live automated test suite is introduced by this
 documentation.
+
+## v0.6.1 validation commands
+
+The observed results above are the v0.6.0 manual baseline. The dedicated
+driver is now selectable as `--execute zebra-rs`. For the new automated
+live scenarios, use the commands in [tests/README.md](../tests/README.md#zebra-rs-driver-and-opt-in-lab-bdd-061).
+The actual v0.6.1 results must be collected on the lab VM. Automatic pager
+handling and mode changes remain separate future milestones.

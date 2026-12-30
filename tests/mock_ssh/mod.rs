@@ -15,7 +15,7 @@ use uuid::Uuid;
 pub use scenario::PROMPT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MockVendor { Linux, Eos, Ios, Junos, Frr, Sonic, EosRejected, EosConfig, EosTimeout }
+pub enum MockVendor { Linux, Eos, Ios, Junos, Frr, Sonic, EosRejected, EosConfig, EosTimeout, ZebraRs }
 
 impl MockVendor {
     fn prompt(self) -> &'static str {
@@ -27,6 +27,7 @@ impl MockVendor {
             Self::Junos => "tester@mx1>",
             Self::Frr => "frr01#",
             Self::Sonic => "tester@sonic:~$",
+            Self::ZebraRs => "zebra-lab>",
         }
     }
 }
@@ -71,6 +72,7 @@ impl MockServer {
             password: password.clone(),
             channel: None,
             pty: false,
+            rows: 80,
             shell: false,
             input: Vec::new(),
             response: None,
@@ -141,6 +143,7 @@ struct MockHandler {
     password: String,
     channel: Option<ChannelId>,
     pty: bool,
+    rows: u32,
     shell: bool,
     input: Vec<u8>,
     response: Option<JoinHandle<()>>,
@@ -179,9 +182,10 @@ impl server::Handler for MockHandler {
         Ok(())
     }
 
-    async fn pty_request(&mut self, channel: ChannelId, _: &str, _: u32, _: u32, _: u32, _: u32, _: &[(Pty, u32)], session: &mut Session) -> Result<(), Self::Error> {
+    async fn pty_request(&mut self, channel: ChannelId, _: &str, _: u32, rows: u32, _: u32, _: u32, _: &[(Pty, u32)], session: &mut Session) -> Result<(), Self::Error> {
         if self.channel == Some(channel) && !self.shell {
             self.pty = true;
+            self.rows = rows;
             session.channel_success(channel)?;
         } else { session.channel_failure(channel)?; }
         Ok(())
@@ -215,7 +219,7 @@ impl server::Handler for MockHandler {
             _ => self.prompt,
         };
         self.commands.lock().unwrap().push(command.clone());
-        let chunks = scenario::vendor_response(self.vendor, &command, self.prompt,
+        let chunks = scenario::vendor_response(self.vendor, &command, self.prompt, self.rows,
             &mut self.paging_off, &mut self.width)
             .unwrap_or_else(|| scenario::response(&command, self.prompt));
         let handle = session.handle();

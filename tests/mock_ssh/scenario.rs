@@ -80,10 +80,29 @@ pub(super) fn response(command: &str, prompt: &str) -> Vec<Chunk> {
 /// Stateful vendor fixtures. These model the preparation contract, not the
 /// complete real vendor CLI. Only the matching vendor's commands change state.
 pub(super) fn vendor_response(
-    vendor: super::MockVendor, command: &str, prompt: &str,
+    vendor: super::MockVendor, command: &str, prompt: &str, rows: u32,
     paging_off: &mut bool, width: &mut Option<u16>,
 ) -> Option<Vec<Chunk>> {
     use super::MockVendor::*;
+    if vendor == ZebraRs {
+        match command {
+            "show ip route" if rows <= 5 => {
+                return Some(vec![chunk(0, b"show ip route\r\nCodes: K - kernel\r\n:".to_vec())]);
+            }
+            "show ip route" => {
+                return Some(vec![
+                    chunk(0, b"show ip ".to_vec()),
+                    chunk(20, b"route\r\nCodes: K - kernel\r\n".to_vec()),
+                    chunk(20, b"K  *> 0.0.0.0/0 via 172.17.0.1\r\n".to_vec()),
+                    chunk(20, format!("{prompt}").into_bytes()),
+                ]);
+            }
+            "show invalid-command" => {
+                return Some(vec![chunk(0, format!("{command}\r\n% No such command: {command}\r\n{prompt}").into_bytes())]);
+            }
+            _ => {}
+        }
+    }
     if command == "show vendor status" {
         let paging = if matches!(vendor, Linux | Sonic) { "N/A" }
             else if *paging_off { "OFF" } else { "ON" };

@@ -439,7 +439,7 @@ async fn vendor_fixture(w: &mut BddWorld, name: String) {
     use mock_ssh::MockVendor::*;
     let kind = match name.as_str() {
         "linux" => Linux, "eos" => Eos, "ios" => Ios, "junos" => Junos,
-        "frr" => Frr, "sonic" => Sonic, "eos-rejected" => EosRejected,
+        "frr" => Frr, "sonic" => Sonic, "zebra-rs" => ZebraRs, "eos-rejected" => EosRejected,
         "eos-config" => EosConfig, "eos-timeout" => EosTimeout,
         _ => panic!("Unknown vendor fixture"),
     };
@@ -473,11 +473,54 @@ fn mock_command_observed(w: &mut BddWorld, command: String, action: String) {
         observed == (action == "sent"), "Unexpected vendor command sequence");
 }
 
+#[given("the local Zebra-RS SSH lab")]
+fn zebra_lab(w: &mut BddWorld) {
+    let key = env::var_os("RC_BDD_ZEBRA_KEY").map(PathBuf::from);
+    let fp = env::var("RC_BDD_ZEBRA_FINGERPRINT").ok();
+    let valid = env::var("RC_BDD_ZEBRA_RS").ok().as_deref() == Some("1")
+        && key.as_ref().is_some_and(|p| p.is_file())
+        && fp.as_ref().is_some_and(|s| s.starts_with("SHA256:") && s != BAD_FP);
+    w.check("Given the local Zebra-RS SSH lab", valid,
+        "Set RC_BDD_ZEBRA_RS=1, RC_BDD_ZEBRA_KEY and verified RC_BDD_ZEBRA_FINGERPRINT");
+    w.key = key;
+    w.fingerprint = fp;
+}
+
+#[when(regex = r#"^I execute Zebra-RS command "(.+)" with (\d+) PTY rows$"#)]
+async fn execute_zebra(w: &mut BddWorld, command: String, rows: u32) {
+    // All live commands are fixed, read-only tests on loopback.
+    assert!(matches!(command.as_str(), "show ip route" | "show invalid-command"));
+    assert!(matches!(rows, 5 | 80));
+    let live = w.mock.is_none();
+    assert!(!live || env::var("RC_BDD_ZEBRA_RS").ok().as_deref() == Some("1"));
+    let mut args = w.ssh_args(w.key.as_ref().unwrap(), w.fingerprint.as_deref().unwrap());
+    if live { args.extend(cli_args(&["--port", "2222"])); }
+    let limit = if rows == 5 && !live { "2" } else { "5" };
+    let columns = if rows == 5 { "80" } else { "200" };
+    args.extend(cli_args(&["--execute", "zebra-rs", "--completion", "hybrid",
+        "--command", &command, "--columns", columns, "--rows", &rows.to_string(),
+        "--timeout", limit, "--hybrid-quiet-ms", "300"]));
+    w.command = Some(command.clone());
+    invoke(w, &format!("When I execute Zebra-RS command {command}"), args).await;
+}
+
+#[then(regex = r#"^command payload has a line starting with "(.+)"$"#)]
+fn payload_prefix(w: &mut BddWorld, prefix: String) {
+    let stdout = w.stdout();
+    let found = stdout.split_once("--- command payload (")
+        .and_then(|(_, rest)| rest.split_once('\n'))
+        .is_some_and(|(_, payload)| payload.lines().any(|line| line.starts_with(&prefix)));
+    w.check("Then command payload contains expected prefix", found, "Payload prefix missing");
+}
+
 #[tokio::main]
 async fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let live = env::var("RC_BDD_LIVE").ok().as_deref() == Some("1");
-    let features = root.join(if live {"tests/features"} else {"tests/features/offline"});
+    let zebra = env::var("RC_BDD_ZEBRA_RS").ok().as_deref() == Some("1");
+    assert!(!(live && zebra), "Select either the Linux or Zebra-RS live lab, not both");
+    let features = root.join(if zebra { "tests/features_zebra_rs" }
+        else if live { "tests/features" } else { "tests/features/offline" });
     let reports = root.join("allure-results");
     fs_ready(&reports);
     BddWorld::cucumber()

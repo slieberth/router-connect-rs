@@ -161,7 +161,40 @@ The native Zebra-RS 26.12.4 CLI has been tested over real OpenSSH against the
 and observed results. The lab uses a loopback-only published SSH port 2222.
 
 This is manual integration evidence, not an additional passing Cucumber
-feature. A dedicated `zebra-rs` driver and opt-in live BDD scenarios are planned
-for v0.6.1. The default `cargo test` suite remains independent of this container.
+feature. This historical v0.6.0 validation is supplemented by the v0.6.1 scenarios
+below. The default `cargo test` suite remains independent of this container.
 Automatic pagination and prompt mode transitions are deliberately not asserted
 as supported yet.
+
+## Zebra-RS driver and opt-in lab BDD (0.6.1)
+
+Offline (includes the scripted Zebra-RS SSH fixture; no Docker required):
+
+```bash
+cargo test --test vendor_drivers
+cargo test --test cucumber -- --tags @zebra_rs
+cargo test
+```
+
+Four offline scenarios cover complete routing output, native CLI error
+recognition, pager timeout and refusal of unverified preparation. The
+fixture models the observed CLI, not a fully functional pager or routing stack.
+The native SSH integration test additionally executes a successful show command
+after a device rejection on the same connection.
+
+Live-only (three scenarios against the existing Zebra-RS SSH lab):
+
+```bash
+export RC_BDD_ZEBRA_KEY="$HOME/.ssh/bdd_lab_ed25519"
+export RC_BDD_ZEBRA_FINGERPRINT="$(sudo docker exec zebra-ssh-lab \
+    ssh-keygen -lf /etc/ssh/hostkeys/ssh_host_ed25519_key.pub | awk '{print $2}')"
+RC_BDD_ZEBRA_RS=1 cargo test --test cucumber -- --tags @zebra_rs
+```
+
+The runner selects a separate feature directory, `tests/features_zebra_rs`.
+It connects only to `127.0.0.1:2222` as `tester` with the explicit key and
+trusted fingerprint. Do not combine `RC_BDD_ZEBRA_RS=1` with `RC_BDD_LIVE=1`
+(the latter selects the legacy Linux lab). Each scenario opens a fresh
+SSH connection and executes only the two approved read-only show commands.
+The 5-row test expects the unmodified pager-enabled lab from v0.6.0 and
+deliberately times out. Do not enable a pager bypass for this baseline suite.

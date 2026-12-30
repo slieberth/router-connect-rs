@@ -1,4 +1,4 @@
-# router-connect-rs — v0.6.0
+# router-connect-rs — v0.6.1
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -22,11 +22,12 @@ describes stream framing, not device CLI success or a remote exit status.
 | 0.4.0 | Echo verification and removal |
 | 0.5.0 | Prompt, timing and hybrid command completion |
 | 0.6.0 | Separate vendor drivers and opt-in session preparation |
+| 0.6.1 | Native Zebra-RS profile, CLI error recognition and opt-in live BDD |
 
 The default regression suite requires no external router. Manual interoperability
-has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The Zebra-RS
-tests use the generic `network-cli` profile; a dedicated driver and automated
-live Zebra-RS BDD scenarios are not yet implemented.
+has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
+Zebra-RS validation used the generic `network-cli` profile; v0.6.1 adds a
+dedicated profile and automated live BDD scenarios for validation on the lab VM.
 
 See [Zebra-RS SSH integration lab](docs/zebra-rs-lab.md) for reproduction,
 observed results and current limitations.
@@ -60,7 +61,7 @@ Replace the example fingerprint below with the verified value. If the server
 negotiates a different key, verify and supply that key's fingerprint as well
 using another --fingerprint. Never trust a scan of an unverified network
 connection alone. Host certificates, SSH agent, password+MFA and keyboard-interactive
-authentication are not supported in v0.6.0.
+authentication are not supported in v0.6.1.
 
 ## Test 1 — Linux
 
@@ -113,7 +114,6 @@ Validation for this change (on the lab VM):
 
 | Planned version | Scope |
 | --- | --- |
-| 0.6.1 | Dedicated Zebra-RS vendor driver and opt-in live integration BDD tests |
 | 0.6.2 | Pager detection and continuation, following deterministic mock tests |
 | 0.7.0 | CLI mode management and explicit prompt renegotiation |
 | 0.8.0 | Jump-host support and verified session context transitions |
@@ -400,7 +400,7 @@ cargo run --bin router-connect -- \
   --command 'whoami'
 ```
 
-`--execute linux|network-cli|junos|eos|ios|frr|sonic` selects the explicit vendor
+`--execute linux|network-cli|junos|eos|ios|frr|sonic|zebra-rs` selects the explicit vendor
 profile (the additional drivers were introduced in v0.6.0).
 `--completion prompt|timing|hybrid` defaults to hybrid.
 `--timeout` is the overall command budget in seconds (also separately used
@@ -431,6 +431,7 @@ configuration or writes startup files.
 | frr | vtysh | `no terminal paginate` | SSH PTY |
 | sonic | SONiC Linux shell | none | SSH PTY |
 | network-cli | generic EXEC prompt | unsupported | SSH PTY |
+| zebra-rs (0.6.1) | native vty operational CLI | not verified; fail closed if requested | SSH PTY |
 
 EOS preparation is restricted to EXEC mode because the same terminal length
 setting in configuration mode may be persistent. Junos screen length zero
@@ -500,3 +501,37 @@ stateful models and do not implement full vendor operating systems.
 - Junos screen length: https://www.juniper.net/documentation/us/en/software/junos/cli-reference/topics/ref/command/set-cli-screen-length-junos-cli.html
 - Junos screen width: https://www.juniper.net/documentation/us/en/software/junos/cli-reference/topics/ref/command/set-cli-screen-width-junos-cli.html
 - FRR vtysh pager: https://docs.frrouting.org/en/stable-7.4/vtysh.html
+
+## Native Zebra-RS driver (0.6.1)
+
+Select `--execute zebra-rs` for the native interactive `vty` CLI, not the
+noninteractive `vtyctl vtysh` compatibility command.
+
+- `hostname>` is operational; `hostname#` is configuration mode. The grammar
+  accepts only the observed single-host identifier form. Prompt discovery still
+  confirms the full prompt and command completion still matches it exactly.
+- The driver does not infer a mode transition during a command. Automatic
+  prompt renegotiation and mode management remain a v0.7.0 milestone.
+- Width is negotiated through SSH PTY dimensions. No verified pager-disable
+  command is available in this lab version. Default `--prepare` deliberately
+  fails closed rather than pretending paging is disabled. Omit preparation
+  or explicitly use `--prepare --skip-paging` for a zero-step operational
+  preparation; this leaves pagination unchanged.
+- The driver recognizes the observed `% No such command:` and
+  `less: command not found` lines. `VendorSession::command_error(&result)`
+  checks only completed results with a matched final prompt. A missing match
+  does not prove command success.
+- A recognized rejection is reported as `Device CLI error:` on stderr, while
+  the payload, completion reason, session state and existing process exit
+  convention remain unchanged. The exit status still describes framing,
+  not device-command success.
+
+```bash
+rc_zebra --execute zebra-rs --completion hybrid --command 'show ip route'
+rc_zebra --execute zebra-rs --completion hybrid --command 'show invalid-command'
+```
+
+See the [lab guide](docs/zebra-rs-lab.md) and [BDD instructions](tests/README.md)
+for standalone offline testing and the optional real SSH test suite. Pager
+continuation is intentionally not implemented: a blocked pager must still
+produce a bounded timeout rather than guess that a colon is a pager prompt.

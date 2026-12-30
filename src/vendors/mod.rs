@@ -7,6 +7,7 @@ pub mod eos;
 pub mod ios;
 pub mod frr;
 pub mod sonic;
+pub mod zebra_rs;
 
 pub use driver::{VendorDriver, VendorSession, PreparationOptions, PreparationKind,
     PreparationStep, PreparationState, PreparationOutcome, PreparationRecord, PreparationReport};

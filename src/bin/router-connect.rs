@@ -4,12 +4,16 @@ use router_connect_rs::{AuthMethod, CliTransport, ConnectConfig, ReadEvent,
     DiscoveryOptions, ProbeNewline, PromptTracker, EchoCapture, EchoLayout, EchoPolicy, EchoWaitEnd,
     CommandOptions, CompletionMode, VendorSession, VendorDriver, PreparationOptions,
     vendors::{PromptProfile, linux::LinuxDriver, network_cli::GenericNetworkDriver,
-        junos::JunosDriver, eos::EosDriver, ios::IosDriver, frr::FrrDriver, sonic::SonicDriver}};
+        junos::JunosDriver, eos::EosDriver, ios::IosDriver, frr::FrrDriver, sonic::SonicDriver,
+        zebra_rs::ZebraRsDriver}};
 use std::{path::PathBuf, time::Duration};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
-enum PromptDriver { Linux, NetworkCli, Junos, Eos, Ios, Frr, Sonic }
+enum PromptDriver { Linux, NetworkCli, Junos, Eos, Ios, Frr, Sonic,
+    #[value(name = "zebra-rs")]
+    ZebraRs,
+}
 
 impl PromptDriver {
     fn profile(self) -> &'static dyn PromptProfile {
@@ -25,6 +29,7 @@ impl PromptDriver {
             Self::Ios => &IosDriver,
             Self::Frr => &FrrDriver,
             Self::Sonic => &SonicDriver,
+            Self::ZebraRs => &ZebraRsDriver,
         }
     }
 }
@@ -297,6 +302,9 @@ async fn main() -> Result<()> {
             println!("Elapsed: {} ms", outcome.elapsed().as_millis());
             println!("--- command payload ({} raw bytes) ---\n{}",
                 outcome.raw().len(), visible(outcome.output().as_bytes()));
+            if let Some(error) = session.command_error(&outcome) {
+                eprintln!("Device CLI error: {}", visible(error.as_bytes()));
+            }
             if let Some(error) = outcome.error() {
                 eprintln!("Command engine error: {}", visible(error.as_bytes()));
             }

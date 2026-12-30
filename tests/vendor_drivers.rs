@@ -59,3 +59,31 @@ fn vendor_profiles_preserve_prompt_grammar() {
     assert_eq!(SonicDriver.prompt_profile().classify("admin@sonic:~$"), Some(PromptKind::ShellUser));
     assert_eq!(FrrDriver.prompt_profile().classify("frr01(config-router)#"), Some(PromptKind::NetworkConfiguration));
 }
+
+#[test]
+fn zebra_rs_distinguishes_operational_and_configuration_prompts() {
+    use router_connect_rs::vendors::zebra_rs::ZebraRsDriver;
+    let profile = ZebraRsDriver.prompt_profile();
+    assert_eq!(profile.classify("zebra-lab>"), Some(PromptKind::NetworkUser));
+    assert_eq!(profile.classify("zebra-lab#"), Some(PromptKind::NetworkConfiguration));
+    assert_eq!(profile.classify("e558fb04890f>"), Some(PromptKind::NetworkUser));
+    for rejected in ["tester@mx1>", "edge(config)#", "K  *>", ">", ":", "zebra lab>", "a/b#"] {
+        assert_eq!(profile.classify(rejected), None, "{rejected}");
+    }
+}
+
+#[test]
+fn zebra_rs_preparation_is_fail_closed_and_error_recognition_is_conservative() {
+    use router_connect_rs::vendors::zebra_rs::ZebraRsDriver;
+    let opts = PreparationOptions { disable_paging: false, terminal_width: Some(200) };
+    assert!(ZebraRsDriver.preparation_plan(PromptKind::NetworkUser, PreparationOptions::default()).is_err());
+    assert!(ZebraRsDriver.preparation_plan(PromptKind::NetworkConfiguration, opts).is_err());
+    assert!(ZebraRsDriver.preparation_plan(PromptKind::NetworkUser, opts).unwrap().is_empty());
+    assert_eq!(ZebraRsDriver.command_error("% No such command: show invalid-command"),
+        Some("% No such command: show invalid-command".to_owned()));
+    assert!(ZebraRsDriver.command_error("less: command not found").is_some());
+    assert!(ZebraRsDriver.command_error("Codes: K - kernel
+K  *> default
+:").is_none());
+    assert!(GenericNetworkDriver.command_error("% No such command: show invalid-command").is_none());
+}

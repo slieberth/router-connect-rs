@@ -44,6 +44,9 @@ pub trait VendorDriver: Send + Sync {
     /// Interpret known CLI error prefixes for the short preparation responses.
     /// No match is not proof of success; actual setting read-back is separate.
     fn preparation_error(&self, output: &str) -> Option<String>;
+    /// Optional conservative application-command error recognition.
+    /// A missing match is not proof of device success; framing is independent.
+    fn command_error(&self, _output: &str) -> Option<String> { None }
 }
 
 pub(crate) fn require_exec(kind: PromptKind) -> Result<()> {
@@ -150,6 +153,16 @@ impl<'a> VendorSession<'a> {
         }
         self.preparation = PreparationState::Prepared;
         Ok(PreparationReport { outcome: PreparationOutcome::Prepared, records })
+    }
+
+    /// Only inspect fully framed payloads with a confirmed final prompt.
+    /// This does not mutate the command result or the session state.
+    pub fn command_error(&self, result: &CommandResult) -> Option<String> {
+        if result.completed() && result.prompt_matched() {
+            self.driver.command_error(&result.output())
+        } else {
+            None
+        }
     }
 
     pub async fn execute(&mut self, command: &str, options: CommandOptions) -> Result<CommandResult> {

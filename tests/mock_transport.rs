@@ -549,3 +549,28 @@ async fn shell_drivers_do_not_send_environment_modification_commands() {
         server.stop().await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn zebra_rs_cli_rejection_does_not_invalidate_a_framed_session() {
+    use router_connect_rs::{VendorSession, CompletionMode, CompletionReason, SessionState,
+        vendors::zebra_rs::ZebraRsDriver};
+    let (server, mut cli) = vendor_transport(mock_ssh::MockVendor::ZebraRs).await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &ZebraRsDriver, discovery_options()).await.unwrap();
+        let opts = command_options(CompletionMode::Hybrid);
+        let invalid = session.execute("show invalid-command", opts).await.unwrap();
+        assert_eq!(invalid.reason(), CompletionReason::PromptAndIdle);
+        assert_eq!(session.command_error(&invalid).as_deref(), Some("% No such command: show invalid-command"));
+        assert_eq!(session.state(), SessionState::Ready);
+        let routes = session.execute("show ip route", opts).await.unwrap();
+        assert_eq!(routes.reason(), CompletionReason::PromptAndIdle);
+        assert!(routes.output().contains("K  *> 0.0.0.0/0"));
+        assert!(session.command_error(&routes).is_none());
+        assert_eq!(session.state(), SessionState::Ready);
+        let commands = server.commands();
+        let nonempty: Vec<_> = commands.iter().filter(|c| !c.is_empty()).map(String::as_str).collect();
+        assert_eq!(nonempty, vec!["show invalid-command", "show ip route"]);
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
