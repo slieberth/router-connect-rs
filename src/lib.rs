@@ -16,3 +16,5 @@ pub use vendors::{JumpPlan, MAX_CONTEXT_DEPTH};
 pub mod session_manager;
 pub use session_manager::{BatchCancellation, SessionManager, SessionJob, SessionPlan,
     SessionPhase, SessionOutcome, SessionReport, SessionCommandRecord};
+pub mod session_registry;
+pub use session_registry::{RegistryOptions, RegistrySnapshot, SessionRegistry};

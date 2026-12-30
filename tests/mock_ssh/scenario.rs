@@ -54,6 +54,10 @@ pub(super) fn response(command: &str, prompt: &str) -> Vec<Chunk> {
             chunk(60, b"\r\nSTILL RUNNING\r\n".to_vec()),
             chunk(60, format!("{prompt} ").into_bytes()),
         ],
+        "show unsolicited" => vec![
+            chunk(0, format!("show unsolicited\r\nOK\r\n{prompt} ").into_bytes()),
+            chunk(600, b"\r\nASYNC EVENT\r\n".to_vec()),
+        ],
         "show neverprompt" => vec![
             chunk(0, b"show neverprompt\r\nPARTIAL\r\n".to_vec()),
         ],

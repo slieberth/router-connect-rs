@@ -143,11 +143,29 @@ impl CommandResult {
     }
 }
 
+enum SessionTransport<'a> {
+    Borrowed(&'a mut CliTransport),
+    Owned(Box<CliTransport>),
+}
+
+impl std::ops::Deref for SessionTransport<'_> {
+    type Target = CliTransport;
+    fn deref(&self) -> &CliTransport {
+        match self { Self::Borrowed(t) => t, Self::Owned(t) => t }
+    }
+}
+
+impl std::ops::DerefMut for SessionTransport<'_> {
+    fn deref_mut(&mut self) -> &mut CliTransport {
+        match self { Self::Borrowed(t) => t, Self::Owned(t) => t }
+    }
+}
+
 /// Single authenticated CLI context with one command in flight. A failed
 /// or ambiguous capture cannot implicitly send another command. The caller
 /// must explicitly establish a known-safe context again outside this engine.
 pub struct CommandSession<'a> {
-    transport: &'a mut CliTransport,
+    transport: SessionTransport<'a>,
     prompt: Prompt,
     rendered_prompt: String,
     state: SessionState,
@@ -164,7 +182,7 @@ impl<'a> CommandSession<'a> {
         let mut tracker = PromptTracker::new();
         let discovery = tracker.discover(transport, profile, options).await?;
         Ok(Self {
-            transport,
+            transport: SessionTransport::Borrowed(transport),
             prompt: discovery.prompt,
             rendered_prompt: discovery.confirmation.current_line(),
             state: SessionState::Ready,
@@ -173,6 +191,25 @@ impl<'a> CommandSession<'a> {
 
     pub fn prompt(&self) -> &Prompt { &self.prompt }
     pub fn state(&self) -> SessionState { self.state }
+
+    /// Passive boundary check for a stored session. Any unsolicited bytes
+    /// (even a plausible prompt) invalidate reuse; do not probe or discard
+    /// them and continue. Quiet is evidence of silence, not liveness.
+    pub(crate) async fn check_reuse_boundary(&mut self, quiet: Duration) -> Result<()> {
+        ensure!(self.state == SessionState::Ready, "command session is not ready");
+        ensure!(!quiet.is_zero() && Instant::now().checked_add(quiet).is_some(),
+            "invalid reuse quiet period");
+        self.state = SessionState::NeedsResync;
+        match self.transport.read(quiet).await? {
+            ReadEvent::Timeout => { self.state = SessionState::Ready; Ok(()) }
+            ReadEvent::Closed => {
+                self.state = SessionState::Closed;
+                anyhow::bail!("SSH channel closed before reuse")
+            }
+            ReadEvent::Data(_) | ReadEvent::ExtendedData { .. } =>
+                anyhow::bail!("unsolicited SSH data before reuse; reconnect required"),
+        }
+    }
 
     /// Returns Err for invalid options/command/state (no command sent).
     /// Once the send is attempted, completion and I/O failures are represented
@@ -422,5 +459,34 @@ impl<'a> CommandSession<'a> {
             capture, reason, elapsed: Instant::now().saturating_duration_since(started),
             final_prompt, prompt_matched, session_state: self.state, error, pager_stats,
         })
+    }
+}
+
+impl CommandSession<'static> {
+    /// An owned transport avoids self-referential session/transport storage.
+    /// The existing borrowed constructor remains unchanged at the API boundary.
+    pub(crate) async fn discover_owned(mut transport: CliTransport,
+        profile: &dyn PromptProfile, options: DiscoveryOptions, cleanup: Duration) -> Result<Self> {
+        let mut tracker = PromptTracker::new();
+        let discovery = match tracker.discover(&mut transport, profile, options).await {
+            Ok(discovery) => discovery,
+            Err(error) => {
+                let _ = transport.disconnect(cleanup).await;
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            transport: SessionTransport::Owned(Box::new(transport)),
+            prompt: discovery.prompt,
+            rendered_prompt: discovery.confirmation.current_line(),
+            state: SessionState::Ready,
+        })
+    }
+
+    pub(crate) async fn disconnect_owned(self, limit: Duration) -> Result<()> {
+        match self.transport {
+            SessionTransport::Owned(transport) => (*transport).disconnect(limit).await,
+            SessionTransport::Borrowed(_) => anyhow::bail!("cannot disconnect a borrowed transport"),
+        }
     }
 }

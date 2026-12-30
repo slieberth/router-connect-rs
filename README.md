@@ -1,4 +1,4 @@
-# router-connect-rs — v0.9.0 (development)
+# router-connect-rs — v0.10.0 (development)
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -26,7 +26,8 @@ describes stream framing, not device CLI success or a remote exit status.
 | 0.6.2 | Opt-in bounded pager continuation for Zebra-RS vt100 |
 | 0.7.0 | Explicit CLI mode transitions and confirmed prompt renegotiation |
 | 0.8.0 | Interactive jump-host context stack and verified real Zebra-RS redispatch |
-| 0.9.0 | Bounded concurrent device sessions and structured results (pending validation) |
+| 0.9.0 | Bounded concurrent device sessions and structured results (validated) |
+| 0.10.0 | Named persistent sessions, exclusive reuse and explicit reconnect (pending validation) |
 
 The default regression suite requires no external router. Manual interoperability
 has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
@@ -903,5 +904,126 @@ ordering, isolated host-key/command/device errors, session deadline,
 queue-time budget, jump plus pager, and invalid or pre-cancelled jobs.
 The v0.8.0 release passed 69 offline BDD scenarios, five direct live
 Zebra-RS scenarios (53 steps) and RC-106 (11 steps), and was pushed and tagged.
-Compilation and runtime validation of the v0.9.0 patch and the new live
-concurrency example are pending on the lab VM.
+The user reported the complete v0.9.0 regression green. The live example
+also completed all three jobs with concurrency limits 1, 2 and 3
+(9 session reports and 12 commands total). The measured per-job elapsed
+times in ms were:
+
+| Job | Limit 1 | Limit 2 | Limit 3 |
+| --- | ---: | ---: | ---: |
+| Linux | 1450 | 1452 | 1575 |
+| Zebra direct | 1141 | 1074 | 1069 |
+| Zebra via jump | 2611 | 2628 | 2730 |
+
+The estimated batch durations from those job durations are 5202, 3702,
+and 2730 ms respectively. They are estimates, not measured wall-clock
+batch timings.
+
+
+## Persistent Session Management (0.10.0)
+
+SessionRegistry complements (does not replace) SessionManager. One named
+entry owns a fresh authenticated SSH transport and a VendorSession. The
+internal engine supports owned or borrowed transports; the existing
+borrowed API is retained. No self-referential pointers, implicit
+credential cache or automatic reconnect are needed.
+
+```mermaid
+flowchart TD
+    A["Application"] --> B["SessionRegistry"]
+    B --> C["ID linux / async mutex"]
+    B --> D["ID zebra / async mutex"]
+    C --> E["Owned SSH / sequential commands"]
+    D --> F["Owned SSH / sequential commands"]
+    E --> G["Existing Command Engine"]
+    F --> G
+```
+
+- Explicit `open(id, config, auth, driver, discovery)` stores a session only
+  once authenticated and prompt discovery succeeds. Drivers must have a
+  static lifetime (built-in drivers already do). Duplicate IDs and capacity
+  violations are rejected before SSH I/O.
+- `execute`, `health_check`, `prepare`, `enter_context`, `leave_context`,
+  and `transition_mode` borrow the registry and lock exactly one named
+  session. Requests on independent IDs can overlap, requests on the same
+  PTY serialize. Open/close/reconnect/reap/shutdown require exclusive
+  registry access; open is sequential in this API.
+- A passive quiet window (default 100 ms) precedes every stored-session
+  operation. Any received bytes, extended data or channel close invalidate
+  reuse; do not silently drain unsolicited output and send new commands.
+  Silence alone is not proof of liveness and does not eliminate the race
+  with output arriving after the check. A health check is an explicit
+  caller-selected read-only CLI command using verified echo and Hybrid.
+- Failed framing or cancellation during I/O blocks reuse. Fully framed,
+  recognized CLI rejections remain separate from framing and may leave
+  Ready; caller decides whether to proceed. No command resend or retry.
+- A snapshot reports last confirmed vendor, prompt, context depth and
+  state, not independent evidence of remote liveness. Nested contexts and
+  preparation state survive across calls. No automatic leaving of modes
+  or nested contexts.
+- Default capacity 8, idle interval 300 seconds, bounded disconnect
+  2 seconds. Idle expiry rejects new operations; `reap_idle()` must be
+  called explicitly by the application to disconnect expired entries and
+  release slots. No background cleanup loop, automatic eviction or load
+  balancing. The idle clock starts at last operation completion; a
+  cancelled operation may retain the prior start timestamp.
+- `reconnect` explicitly removes the named entry and opens a caller-provided
+  replacement using new supplied connection/auth parameters; failure
+  leaves the ID absent. `close` and `shutdown` remove entries and attempt
+  bounded disconnect without sending CLI exit/commit/discard. The
+  application must restore/resolve configuration context before closing
+  when appropriate. Dropping futures cannot guarantee remote command
+  cancellation or awaited disconnect; explicitly await cleanup.
+
+### API
+
+```rust
+use router_connect_rs::{SessionRegistry, RegistryOptions, DiscoveryOptions,
+    CommandOptions, vendors::linux::LinuxDriver};
+
+let mut registry = SessionRegistry::new(RegistryOptions::default())?;
+registry.open("linux", config, auth, &LinuxDriver, DiscoveryOptions::default()).await?;
+let first = registry.execute("linux", "whoami", CommandOptions::default(), None).await?;
+let second = registry.execute("linux", "uname -s", CommandOptions::default(), None).await?;
+assert!(first.result.completed() && second.result.completed());
+registry.close("linux").await?;
+```
+
+### Live lab example
+
+Reuse the existing three RC_LAB_KEY, RC_LAB_LINUX_FP and RC_LAB_ZEBRA_FP
+environment variables from the concurrent example. Run:
+
+```bash
+cargo run --example persistent_lab
+```
+
+Opens three sessions, keeps the jump target active across two rounds of
+concurrent read-only commands, explicitly returns to Linux, runs a health
+check, and disconnects all registry entries. No extra container is needed.
+The lab and regression tests must be run on the VM before this release.
+
+### Offline regression
+
+```bash
+unset RC_BDD_JUMP RC_BDD_ZEBRA_RS RC_BDD_LIVE
+cargo check --all-targets
+cargo test --test persistent_sessions
+cargo test --test cucumber -- --tags @persistent
+cargo test
+```
+
+Six scenarios RC-120–125 cover same-session serialization and distinct
+session overlap, idle/capacity rules, timeout/reconnect, unsolicited data,
+persistent nested and mode contexts, pager and framed rejection.
+Compilation and execution of this patch are pending on the lab VM.
+
+### Proposed 1.0 roadmap
+
+- 0.10.0: persistent named sessions and controlled reuse
+- 0.11.0: explicit interactive authentication and dialog handling
+- 0.12.0: API stabilization, integration regression and release hardening
+- 1.0.0: stable public API after acceptance criteria are met
+
+Additional vendors, native ProxyJump and Python bindings are follow-up
+features, not prerequisites for this proposed core release.

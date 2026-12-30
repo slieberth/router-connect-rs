@@ -1,6 +1,8 @@
 mod mock_ssh;
 #[path = "support/concurrency.rs"]
 mod concurrency;
+#[path = "support/persistent.rs"]
+mod persistent;
 
 #[path = "fixtures/terminal.rs"]
 mod terminal_fixtures;
@@ -26,6 +28,7 @@ const LOGIN_OK: &str = "SSH authenticated; PTY and shell accepted.";
 struct BddWorld {
     output: Option<Output>,
     concurrency_result: Option<Result<(), String>>,
+    persistent_result: Option<Result<(), String>>,
     terminal_fixture: Option<&'static terminal_fixtures::Fixture>,
     terminal: Option<TerminalParser>,
     prompt_transport: Option<CliTransport>,
@@ -666,6 +669,29 @@ fn concurrent_contract(w: &mut BddWorld) {
         None => "Concurrent case did not run".into(),
     };
     w.check("Then the concurrent session contract holds", error.is_empty(), &error);
+}
+
+#[given("the embedded persistent SSH fixture suite")]
+fn persistent_fixture_suite(w: &mut BddWorld) {
+    w.check("Given the embedded persistent SSH fixture suite",
+        w.mock.is_none(), "Persistent scenarios own separate fixtures");
+}
+
+#[when(regex = r#"^I run the persistent session case "(.+)"$"#)]
+async fn persistent_session_case(w: &mut BddWorld, case: String) {
+    let start = allure::now_ms();
+    w.persistent_result = Some(persistent::run_case(&case).await.map_err(|error| error.to_string()));
+    w.record(&format!("When I run persistent session case {case}"), start, true, "");
+}
+
+#[then("the persistent session contract holds")]
+fn persistent_contract(w: &mut BddWorld) {
+    let error = match w.persistent_result.as_ref() {
+        Some(Ok(())) => String::new(),
+        Some(Err(error)) => error.clone(),
+        None => "Persistent case did not run".into(),
+    };
+    w.check("Then the persistent session contract holds", error.is_empty(), &error);
 }
 
 #[tokio::main]

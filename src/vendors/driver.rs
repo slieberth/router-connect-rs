@@ -246,3 +246,21 @@ impl<'a> VendorSession<'a> {
         self.session.execute(command, options).await
     }
 }
+
+
+impl VendorSession<'static> {
+    pub(crate) async fn discover_owned(transport: CliTransport, driver: &'static dyn VendorDriver,
+        options: DiscoveryOptions, cleanup: std::time::Duration) -> Result<Self> {
+        let session = CommandSession::discover_owned(transport, driver.prompt_profile(), options, cleanup).await?;
+        Ok(Self { session, driver, preparation: PreparationState::NotRequested, parents: Vec::new() })
+    }
+
+    pub(crate) async fn check_reuse_boundary(&mut self, quiet: std::time::Duration) -> Result<()> {
+        ensure!(self.state() == SessionState::Ready, "vendor session is not ready");
+        self.session.check_reuse_boundary(quiet).await
+    }
+
+    pub(crate) async fn disconnect_owned(self, limit: std::time::Duration) -> Result<()> {
+        self.session.disconnect_owned(limit).await
+    }
+}

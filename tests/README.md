@@ -340,3 +340,22 @@ real nested OpenSSH or routing daemons. For the live parallel lab example
 see [Concurrent Device Sessions](../README.md#local-real-device-example).
 Retest the independent five Zebra-RS scenarios and RC-106 after the full
 offline suite. No live batch test is run by default.
+
+
+## Persistent sessions (0.10.0)
+
+```bash
+unset RC_BDD_JUMP RC_BDD_ZEBRA_RS RC_BDD_LIVE
+cargo check --all-targets
+cargo test --test persistent_sessions -- --nocapture
+cargo test --test cucumber -- --tags @persistent
+cargo test
+```
+
+Six BDD scenarios RC-120–125 share real loopback SSH contract helpers with
+Rust integration tests: reuse and serialization, concurrency across IDs,
+idle expiration/capacity, timeout/reconnect, unsolicited bytes, jump/mode
+context preservation, pager and framed vendor rejection. The fixture
+emulates nested CLI changes, not actual nested OpenSSH. For the live lab
+use `cargo run --example persistent_lab` with the same environment variables
+as the concurrent example. Run direct Zebra-RS and RC-106 regressions too.
