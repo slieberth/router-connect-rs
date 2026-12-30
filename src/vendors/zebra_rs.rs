@@ -1,7 +1,7 @@
 //! Native Zebra-RS vty CLI, not the noninteractive FRR compatibility layer.
 use super::{PromptProfile, identifier};
 use super::driver::{PreparationOptions, PreparationStep, VendorDriver, known_error};
-use crate::{PromptKind, PagerProfile, PagerAction, TerminalParser};
+use crate::{Prompt, PromptKind, PagerProfile, PagerAction, TerminalParser, CliMode, ModeTransitionPlan};
 use anyhow::{Result, ensure};
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -39,6 +39,21 @@ impl VendorDriver for ZebraRsDriver {
     }
 
     fn pager_profile(&self) -> Option<&dyn PagerProfile> { Some(&ZebraRsPager) }
+    fn supports_mode_transitions(&self) -> bool { true }
+
+    fn mode_transition(&self, current: &Prompt, target: CliMode) -> Result<ModeTransitionPlan> {
+        let (command, host, suffix) = match (current.kind(), target) {
+            (PromptKind::NetworkUser, CliMode::Configuration) =>
+                ("configure", current.text().strip_suffix('>'), '#'),
+            (PromptKind::NetworkConfiguration, CliMode::Operational) =>
+                ("exit", current.text().strip_suffix('#'), '>'),
+            _ => anyhow::bail!("unsupported or already active Zebra-RS CLI mode"),
+        };
+        let host = host.filter(|host| identifier(host)).ok_or_else(|| anyhow::anyhow!("invalid Zebra-RS prompt identity"))?;
+        let expected = Prompt::candidate(&format!("{host}{suffix}"), &ZebraRsPrompt)
+            .ok_or_else(|| anyhow::anyhow!("invalid Zebra-RS transition target"))?;
+        Ok(ModeTransitionPlan { command: command.into(), expected })
+    }
 
     fn command_error(&self, output: &str) -> Option<String> {
         known_error(output, &["% no such command:", "less: command not found"])

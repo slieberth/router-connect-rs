@@ -84,6 +84,30 @@ pub(super) fn vendor_response(
     paging_off: &mut bool, width: &mut Option<u16>,
 ) -> Option<Vec<Chunk>> {
     use super::MockVendor::*;
+    if matches!(vendor, ZebraRs | ZebraRsModeRejected | ZebraRsModeUnstable | ZebraRsModeWrongHost) {
+        match command {
+            "configure" if vendor == ZebraRsModeRejected => {
+                return Some(vec![chunk(0, format!("configure\r\n% No such command: configure\r\n{prompt}").into_bytes())]);
+            }
+            "configure" if vendor == ZebraRsModeWrongHost => {
+                return Some(vec![
+                    chunk(0, b"configure\r\nzebra-lab#".to_vec()),
+                    chunk(50, format!("\r\n{prompt}").into_bytes()),
+                ]);
+            }
+            "configure" | "exit" => {
+                return Some(vec![
+                    chunk(0, format!("{command}\r\n").into_bytes()),
+                    chunk(25, prompt.as_bytes()[..prompt.len()-1].to_vec()),
+                    chunk(25, prompt.as_bytes()[prompt.len()-1..].to_vec()),
+                ]);
+            }
+            "show" if prompt.ends_with('#') => {
+                return Some(vec![chunk(0, format!("show\r\n{prompt}").into_bytes())]);
+            }
+            _ => {}
+        }
+    }
     if vendor == ZebraRs {
         match command {
             "show ip route" if rows <= 5 => {

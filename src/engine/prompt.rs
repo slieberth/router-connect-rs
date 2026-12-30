@@ -23,6 +23,13 @@ pub struct Prompt {
 }
 
 impl Prompt {
+    /// Construct a grammar-validated candidate; this is not confirmation.
+    pub fn candidate(text: &str, profile: &dyn PromptProfile) -> Option<Self> {
+        if text.is_empty() || text.len() > 512 || text.chars().any(char::is_control) { return None; }
+        let kind = profile.classify(text)?;
+        Some(Self { text: text.to_owned(), kind })
+    }
+
     pub fn text(&self) -> &str { &self.text }
     pub fn kind(&self) -> PromptKind { self.kind }
 
@@ -42,9 +49,7 @@ pub fn prompt_candidate(terminal: &TerminalParser, profile: &dyn PromptProfile) 
     let line = terminal.current_line();
     let text = canonical(&line);
     // Bound prompt identities independently of the parser's output limits.
-    if text.is_empty() || text.len() > 512 || text.chars().any(char::is_control) { return None; }
-    let kind = profile.classify(text)?;
-    Some(Prompt { text: text.to_owned(), kind })
+    Prompt::candidate(text, profile)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

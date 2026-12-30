@@ -226,3 +226,38 @@ RC_BDD_ZEBRA_RS=1 cargo test --test cucumber -- --tags @zebra_rs
 One additional live scenario verifies the whole routing table at five PTY
 rows. The original timeout scenario still runs without `--pager` and is
 expected to fail framing safely. Keep the pager-enabled lab configuration.
+
+## Mode transitions and prompt renegotiation (0.7.0)
+
+```bash
+cargo test --test mode_management
+cargo test --test mock_transport
+cargo test --test cucumber -- --tags @mode
+cargo test
+```
+
+Unit tests check the Zebra-RS transition plans and required echo/Hybrid
+policies. Native SSH tests check two independently confirmed changes on the
+same connection, same-mode refusal, exact command ordering, old-prompt
+rejection, unexpected hostname and failed confirmation, and ordinary execute
+not adopting a changed prompt. Four offline BDD scenarios cover the cycle
+and failure paths.
+
+The real-device scenario uses only `configure`, read-only `show`, and
+`exit`, with exactly one authenticated connection and a fresh blank-line
+probe after each mode change. Run the existing Zebra-RS lab using its
+documented fingerprint/key variables:
+
+```bash
+RC_BDD_ZEBRA_RS=1 cargo test --test cucumber -- --tags @mode
+RC_BDD_ZEBRA_RS=1 cargo test --test cucumber -- --tags @zebra_rs
+```
+
+Use a clean lab without pending configuration edits. The v0.7.0 mode test
+requires the documented [privileged lab update](../docs/zebra-rs-lab.md#privileged-lab-update-for-v070-mode-tests); an unprivileged vty asks for the
+root password. These tests do not commit or discard configuration. The
+default offline suite does not require the lab.
+
+Manual v0.7.0 validation succeeded with both mode transitions Confirmed and
+Session Ready, followed by a five-row pager regression (2 advances, 1 quit,
+complete payload). Rerun the whole live suite before the release.

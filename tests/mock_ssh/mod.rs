@@ -15,7 +15,7 @@ use uuid::Uuid;
 pub use scenario::PROMPT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MockVendor { Linux, Eos, Ios, Junos, Frr, Sonic, EosRejected, EosConfig, EosTimeout, ZebraRs }
+pub enum MockVendor { Linux, Eos, Ios, Junos, Frr, Sonic, EosRejected, EosConfig, EosTimeout, ZebraRs, ZebraRsModeRejected, ZebraRsModeUnstable, ZebraRsModeWrongHost }
 
 impl MockVendor {
     fn prompt(self) -> &'static str {
@@ -27,7 +27,7 @@ impl MockVendor {
             Self::Junos => "tester@mx1>",
             Self::Frr => "frr01#",
             Self::Sonic => "tester@sonic:~$",
-            Self::ZebraRs => "zebra-lab>",
+            Self::ZebraRs | Self::ZebraRsModeRejected | Self::ZebraRsModeUnstable | Self::ZebraRsModeWrongHost => "zebra-lab>",
         }
     }
 }
@@ -234,12 +234,19 @@ impl server::Handler for MockHandler {
         // Phase 1 fixture supports one in-flight command. Never reorder writes.
         if self.response.as_ref().is_some_and(|task| !task.is_finished()) { return Err(russh::Error::Disconnect); }
         // Scripted interactive context changes; no nested real SSH process.
-        self.prompt = match command.as_str() {
+        self.prompt = match (self.vendor, command.as_str()) {
+            (MockVendor::ZebraRs | MockVendor::ZebraRsModeUnstable, "configure") => "zebra-lab#",
+            (MockVendor::ZebraRsModeWrongHost, "configure") => "wrong-host#",
+            (MockVendor::ZebraRsModeRejected, "configure") => self.prompt,
+            (MockVendor::ZebraRs, "exit") if self.prompt == "zebra-lab#" => "zebra-lab>",
+            (MockVendor::ZebraRsModeUnstable, "") if self.prompt == "zebra-lab#" => "wrong-host#",
+            _ => match command.as_str() {
             "jump mock-router" => "edge01#",
             "jump unstable" => "unstable#",
             "exit" => PROMPT,
             "" if self.prompt == "unstable#" => "different#",
             _ => self.prompt,
+            },
         };
         self.commands.lock().unwrap().push(command.clone());
         if self.vendor == MockVendor::ZebraRs && command == "show ip route" && self.rows <= 5 {

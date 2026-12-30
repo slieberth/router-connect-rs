@@ -2,7 +2,7 @@
 //! No automatic privilege escalation, configuration changes or pager replies.
 use crate::{
     CommandOptions, CommandResult, CommandSession, CompletionMode, CompletionReason,
-    CliTransport, DiscoveryOptions, EchoPolicy, Prompt, PromptKind, SessionState, PagerOptions, PagerProfile,
+    CliTransport, DiscoveryOptions, EchoPolicy, Prompt, PromptKind, SessionState, PagerOptions, PagerProfile, CliMode, ModeTransitionPlan, ModeTransitionResult,
 };
 use super::PromptProfile;
 use anyhow::{Result, ensure};
@@ -48,6 +48,10 @@ pub trait VendorDriver: Send + Sync {
     /// A missing match is not proof of device success; framing is independent.
     fn command_error(&self, _output: &str) -> Option<String> { None }
     fn pager_profile(&self) -> Option<&dyn PagerProfile> { None }
+    fn supports_mode_transitions(&self) -> bool { false }
+    fn mode_transition(&self, _current: &Prompt, _target: CliMode) -> Result<ModeTransitionPlan> {
+        anyhow::bail!("vendor has no verified mode transitions")
+    }
 }
 
 pub(crate) fn require_exec(kind: PromptKind) -> Result<()> {
@@ -164,6 +168,13 @@ impl<'a> VendorSession<'a> {
         } else {
             None
         }
+    }
+
+    /// Change to a vendor-approved CLI mode and confirm the exact new prompt.
+    pub async fn transition_mode(&mut self, target: CliMode, options: CommandOptions) -> Result<ModeTransitionResult> {
+        ensure!(self.preparation != PreparationState::Failed, "vendor preparation failed; reconnect before executing commands");
+        let plan = self.driver.mode_transition(self.session.prompt(), target)?;
+        self.session.transition(plan, self.driver.prompt_profile(), options).await
     }
 
     pub async fn execute_paged(&mut self, command: &str, options: CommandOptions, pager: PagerOptions) -> Result<CommandResult> {

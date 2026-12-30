@@ -1,4 +1,4 @@
-# Zebra-RS SSH integration lab — v0.6.0
+# Zebra-RS SSH integration lab — v0.6.0–v0.7.0
 
 This lab provides a real routing CLI in addition to the deterministic embedded
 Rust SSH fixture. The original Zebra-RS and BNG Blaster containers are left
@@ -49,6 +49,9 @@ CMD []
 ```
 
 The `less` dependency is required by the native CLI for paged show output.
+This original image runs vty unprivileged. For the v0.7.0 mode tests, apply
+the [privileged lab update](#privileged-lab-update-for-v070-mode-tests) below
+before building and launching.
 
 **sshd_config**
 
@@ -236,8 +239,8 @@ documentation.
 The observed results above are the v0.6.0 manual baseline. The dedicated
 driver is now selectable as `--execute zebra-rs`. For the new automated
 live scenarios, use the commands in [tests/README.md](../tests/README.md#zebra-rs-driver-and-opt-in-lab-bdd-061).
-The actual v0.6.1 results must be collected on the lab VM. Automatic pager
-handling and mode changes remain separate future milestones.
+The v0.6.1 lab run passed all 3 live scenarios (27 steps). Pager handling
+and mode changes were introduced in the subsequent versions.
 
 ## Observed VT100 pager interaction and v0.6.2
 
@@ -261,3 +264,84 @@ rc_zebra --execute zebra-rs --completion hybrid --pager \
 ```
 
 The previous timeout behavior without pager opt-in remains a regression case.
+
+## v0.7.0 configuration mode cycle
+
+The manual v0.6.0 observation of `zebra-lab>` / `zebra-lab#` is now modeled
+as an explicit enter/show/exit sequence on a single authenticated session:
+
+```bash
+rc_zebra --execute zebra-rs --completion hybrid \
+    --enter-config --exit-config --command 'show'
+```
+
+Run only against the clean lab. The command reports a confirmed Configuration
+prompt before executing show and a confirmed Operational prompt when explicitly
+leaving. Both mode transitions require a verified echo, a quiet exact target
+and a second independent matching prompt before reuse. No configuration edits,
+commit, discard or password response are sent. Validate with the new
+`@mode` live BDD scenario.
+
+## Privileged lab update for v0.7.0 mode tests
+
+The native CLI requested `Root password:` when `configure` was sent as the
+unprivileged tester. The original transition failed with DeadlineExceeded
+and NeedsResync, without sending a password or application command. A direct
+root CLI in the same container confirmed that configuration mode works.
+
+For the disposable, loopback-only test lab, authorize the existing key-based
+tester to execute the native vty as root **inside the container**. No SSH
+root login, password authentication or root password is needed. A root vty
+may offer shell execution or other privileged functions; this is explicitly
+not a production access boundary. Do not mount the Docker socket, host
+filesystem, private keys or other sensitive paths, expose the lab externally,
+or add unrestricted sudo permissions.
+
+From the original lab directory, apply the following changes **once**:
+
+```bash
+cd ~/bngblaster-lab/zebra-rs-ssh-lab
+sed -i 's/openssh-server less/openssh-server less sudo/' Dockerfile
+
+cat > zebra-vty.sudoers <<'SUDOERS'
+tester ALL=(root) NOPASSWD: NOSETENV: /usr/bin/vty ""
+SUDOERS
+
+cat >> Dockerfile <<'DOCKERFILE'
+
+COPY zebra-vty.sudoers /etc/sudoers.d/zebra-vty
+
+RUN chmod 0440 /etc/sudoers.d/zebra-vty \
+    && visudo -cf /etc/sudoers
+DOCKERFILE
+
+sed -i 's|^ForceCommand /usr/bin/vty$|ForceCommand /usr/bin/sudo -n /usr/bin/vty|' sshd_config
+
+sudo docker build -t zebra-rs-ssh-lab:26.12.4 .
+```
+
+The sudoers rule permits just the named command without arguments; the vty
+itself is still privileged. Keep `PermitRootLogin no`, key-only SSH and the
+loopback port binding unchanged. Remove only the existing lab container
+and recreate it using the launch command above. Keep the host-key volume,
+which preserves the pinned fingerprint. Do not repeat these edits if already
+applied. Run the normal SSH, mode and pager regression tests after a rebuild.
+
+### v0.7.0 manual validation
+
+Observed on the Ubuntu ARM64 VM with the updated lab image:
+
+| Test | Result | Final prompt | Session state | Elapsed |
+| --- | --- | --- | --- | --- |
+| `configure → show → exit` | Both transitions Confirmed; show PromptAndIdle, echo Verified | `zebra-lab>` | Ready | 336 ms (show only) |
+| `show ip route`, 80×5 PTY, opt-in pager | PromptAndIdle, 2 advances, 1 quit; complete routing table | `zebra-lab>` | Ready | 1268 ms |
+
+The configuration display was empty, as expected for this unconfigured lab.
+The mode transition timings are not included in the reported 336 ms command
+elapsed time. The pager result confirms that the updated SSH force command
+is compatible with the observed pager protocol. These are manual results;
+run the complete live BDD suite before the release checkpoint.
+
+Interactive password authentication *inside* the router CLI is a separate
+future requirement from SSH authentication. No default credential submission
+or automatic answering of unknown interactive dialogs is provided.

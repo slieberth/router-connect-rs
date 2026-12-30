@@ -1,4 +1,4 @@
-# router-connect-rs — v0.6.2
+# router-connect-rs — v0.7.0
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -24,6 +24,7 @@ describes stream framing, not device CLI success or a remote exit status.
 | 0.6.0 | Separate vendor drivers and opt-in session preparation |
 | 0.6.1 | Native Zebra-RS profile, CLI error recognition and opt-in live BDD |
 | 0.6.2 | Opt-in bounded pager continuation for Zebra-RS vt100 |
+| 0.7.0 | Explicit CLI mode transitions and confirmed prompt renegotiation |
 
 The default regression suite requires no external router. Manual interoperability
 has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
@@ -62,7 +63,7 @@ Replace the example fingerprint below with the verified value. If the server
 negotiates a different key, verify and supply that key's fingerprint as well
 using another --fingerprint. Never trust a scan of an unverified network
 connection alone. Host certificates, SSH agent, password+MFA and keyboard-interactive
-authentication are not supported in v0.6.2.
+authentication are not supported in v0.7.0.
 
 ## Test 1 — Linux
 
@@ -115,7 +116,6 @@ Validation for this change (on the lab VM):
 
 | Planned version | Scope |
 | --- | --- |
-| 0.7.0 | CLI mode management and explicit prompt renegotiation |
 | 0.8.0 | Jump-host support and verified session context transitions |
 | 0.9.0 | Concurrent device sessions |
 
@@ -388,8 +388,8 @@ fragmented prompt may still have a delayed suffix, e.g. trailing whitespace.
 Use Hybrid for normal multi-command reuse. Reconnect or explicitly establish
 a known-safe CLI context after failure; rediscovery must never send a blank
 probe to an active command or password dialogue. Nested jump login, privilege
-mode changes, interactive pager handling and remote exit status remain future
-work. Opt-in vendor preparation was added in v0.6.0 (see below).
+mode changes, interactive pager handling and remote exit status were outside
+the original engine. See the later explicit vendor, pager and mode APIs below.
 
 ### Opt-in CLI
 
@@ -577,4 +577,83 @@ This is not a general full-screen terminal emulator or pager automation for
 other devices. The marker is a conservative heuristic, not cryptographic
 proof: use it only in known idle CLI contexts with safe read-only commands.
 Multi-row repaint, alternate-screen paging and native pager disable remain
-unverified. Automatic mode transitions are still planned for v0.7.0.
+unverified. Explicit native Zebra-RS mode transitions are provided by v0.7.0 below.
+
+## CLI Mode Management & Prompt Renegotiation (0.7.0)
+
+Ordinary commands still match only the previously confirmed full prompt.
+Mode transitions are explicit operations on the same SSH PTY. No OS
+auto-detection, privilege escalation, configuration commit, command resend
+or blind rediscovery is performed.
+
+The supported and observed native Zebra-RS plans are:
+
+| From | To | Command | Expected full prompt |
+| --- | --- | --- | --- |
+| Operational | Configuration | `configure` | same hostname + `#` |
+| Configuration | Operational | `exit` | same hostname + `>` |
+
+The vendor driver constructs the exact target from the current confirmed
+identity. A mode already active, unsupported vendor or invalid transition
+is rejected before sending a command.
+
+1. Require Hybrid completion and Required echo; allocate one absolute deadline
+   for the transition command and independent confirmation.
+2. Execute the transition exactly once, requiring the complete expected prompt
+   and a quiet interval. Returning to the previous prompt yields
+   `TransitionRejected`; an unrelated prompt cannot authorize a probe.
+3. Keep the session NeedsResync, send one blank line only after the quiet
+   expected target, and require the identical full prompt in a fresh capture.
+4. Only then publish the new prompt/kind and mark the session Ready. A failed
+   or cancelled transition retains the previous identity for diagnostics and
+   forbids further commands. The command result and independent probe raw
+   stream are retained separately in `ModeTransitionResult`.
+
+### CLI
+
+```bash
+rc_zebra --execute zebra-rs --completion hybrid \
+    --enter-config --exit-config --command 'show'
+```
+
+`--enter-config` explicitly requests entry before the application command.
+`--exit-config` explicitly requests return afterwards, only if the application
+command left a Ready session. It requires `--enter-config`. Both transitions,
+and the command itself, use the same authenticated channel. Each operation has
+its own configured timeout; the transition's first phase and confirmation share
+that operation's budget. Do not combine this lab example with configuration
+mutations. An interactive commit/discard/password dialogue must not be answered
+automatically; it fails closed. Application command metadata is a snapshot
+before the optional exit; transition metadata reports the final state.
+
+### Rust API
+
+```rust
+use router_connect_rs::{CliMode, VendorSession, CommandOptions,
+    DiscoveryOptions, vendors::zebra_rs::ZebraRsDriver};
+
+let mut session = VendorSession::discover(
+    &mut cli, &ZebraRsDriver, DiscoveryOptions::default(),
+).await?;
+let opts = CommandOptions::default();
+let enter = session.transition_mode(CliMode::Configuration, opts).await?;
+assert!(enter.confirmed());
+let result = session.execute("show", opts).await?;
+assert!(result.completed());
+let exit = session.transition_mode(CliMode::Operational, opts).await?;
+assert!(exit.confirmed());
+```
+
+`ModeTransitionResult::command` is the provisional command capture, not the
+final transition outcome; check `confirmed()` before reuse. Confirmation is
+still a heuristic based on the verified prompt, echo, quiet periods and a
+fresh probe. The supplied vendor plan must describe an already known safe
+mode-changing command. Only Zebra-RS is implemented in this release; other
+vendors and nested/jump-host contexts require separate verified plans.
+
+In the real lab the unprivileged vty requested `Root password:`. The
+transition correctly failed closed. With the documented, isolated
+[privileged CLI lab configuration](docs/zebra-rs-lab.md#privileged-lab-update-for-v070-mode-tests), both mode transitions were manually confirmed and
+the five-row pager regression completed with two advances and one quit.
+The interactive password dialog itself is not automated; it is a separate
+requirement for future context and authentication management.

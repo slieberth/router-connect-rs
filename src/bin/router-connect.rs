@@ -2,7 +2,7 @@ use anyhow::{Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use router_connect_rs::{AuthMethod, CliTransport, ConnectConfig, ReadEvent,
     DiscoveryOptions, ProbeNewline, PromptTracker, EchoCapture, EchoLayout, EchoPolicy, EchoWaitEnd,
-    CommandOptions, CompletionMode, VendorSession, VendorDriver, PreparationOptions, PagerOptions,
+    CommandOptions, CompletionMode, VendorSession, VendorDriver, PreparationOptions, PagerOptions, CliMode, ModeTransitionResult, validate_transition_options,
     vendors::{PromptProfile, linux::LinuxDriver, network_cli::GenericNetworkDriver,
         junos::JunosDriver, eos::EosDriver, ios::IosDriver, frr::FrrDriver, sonic::SonicDriver,
         zebra_rs::ZebraRsDriver}};
@@ -99,6 +99,12 @@ struct Args {
     /// Do not issue CLI-width commands during preparation (PTY width unchanged).
     #[arg(long, requires = "prepare")]
     skip_cli_width: bool,
+    /// Enter the vendor's configuration mode before the application command.
+    #[arg(long, requires = "execute")]
+    enter_config: bool,
+    /// Explicitly return to operational mode after a safely framed command.
+    #[arg(long, requires = "enter_config")]
+    exit_config: bool,
     /// Opt in to the selected vendor's verified pager protocol (Zebra-RS vt100).
     #[arg(long, requires = "execute")]
     pager: bool,
@@ -201,6 +207,23 @@ fn visible(data: &[u8]) -> String {
     }).collect()
 }
 
+fn print_transition(report: &ModeTransitionResult) {
+    println!("Mode transition: {} -> {}", visible(report.previous.text().as_bytes()), visible(report.expected.text().as_bytes()));
+    println!("Mode transition outcome: {:?}", report.outcome);
+    println!("Mode transition command completion: {:?}", report.command.reason());
+    println!("Mode transition session state: {:?}", report.session_state);
+    if report.confirmed() {
+        println!("Mode transition confirmed prompt: {}", visible(report.expected.text().as_bytes()));
+        println!("Mode transition confirmed kind: {:?}", report.expected.kind());
+    }
+    if let Some(error) = report.error.as_deref().or_else(|| report.command.error()) {
+        eprintln!("Mode transition error: {}", visible(error.as_bytes()));
+    }
+    if !report.confirmed() {
+        eprintln!("Mode transition partial payload: {}", visible(report.command.output().as_bytes()));
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -239,6 +262,11 @@ async fn main() -> Result<()> {
         ..Default::default()
     };
     if args.execute.is_some() { command_options.validate()?; }
+    if args.enter_config {
+        ensure!(args.execute.is_some_and(|driver| driver.vendor().supports_mode_transitions()),
+            "vendor has no verified mode transitions");
+        validate_transition_options(command_options)?;
+    }
     let pager_options = if args.pager {
         ensure!(args.execute.is_some_and(|driver| driver.vendor().pager_profile().is_some()),
             "vendor has no verified pager profile");
@@ -313,12 +341,25 @@ async fn main() -> Result<()> {
                 println!("Preparation steps: {}", report.records.len());
                 ensure!(report.accepted(), "vendor preparation failed: {:?}", report.outcome);
             }
+            if args.enter_config {
+                let report = session.transition_mode(CliMode::Configuration, command_options).await?;
+                print_transition(&report);
+                ensure!(report.confirmed(), "enter configuration mode failed: {:?}", report.outcome);
+            }
             let command = args.command.as_deref().expect("clap requires command");
             let outcome = if let Some(pager) = pager_options {
                 session.execute_paged(command, command_options, pager).await?
             } else {
                 session.execute(command, command_options).await?
             };
+            let mut exit_ok = !args.exit_config;
+            if args.exit_config && outcome.completed() && session.state() == router_connect_rs::SessionState::Ready {
+                let report = session.transition_mode(CliMode::Operational, command_options).await?;
+                print_transition(&report);
+                exit_ok = report.confirmed();
+            } else if args.exit_config {
+                eprintln!("Configuration exit not attempted: application command did not leave a ready session");
+            }
             if pager_options.is_some() {
                 println!("Pager advances: {}", outcome.pager_stats().advances);
                 println!("Pager quits: {}", outcome.pager_stats().quits);
@@ -340,6 +381,7 @@ async fn main() -> Result<()> {
                 eprintln!("Idle-based completion without a confirmed final prompt; session must not be reused.");
             }
             ensure!(outcome.completed(), "command completion failed: {:?}", outcome.reason());
+            ensure!(exit_ok, "configuration exit not confirmed");
             return Ok(());
         }
 

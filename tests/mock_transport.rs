@@ -683,3 +683,82 @@ async fn pager_does_not_send_quit_if_end_marker_is_transient() {
     cli.disconnect(Duration::from_secs(5)).await.unwrap();
     server.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn zebra_mode_cycle_renegotiates_both_prompts_on_one_connection() {
+    use router_connect_rs::{VendorSession, CompletionMode, CliMode, PromptKind, SessionState,
+        TransitionOutcome, vendors::zebra_rs::ZebraRsDriver};
+    let (server, mut cli) = vendor_transport(mock_ssh::MockVendor::ZebraRs).await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &ZebraRsDriver, discovery_options()).await.unwrap();
+        let opts = command_options(CompletionMode::Hybrid);
+        let enter = session.transition_mode(CliMode::Configuration, opts).await.unwrap();
+        assert_eq!(enter.outcome, TransitionOutcome::Confirmed);
+        assert_eq!(enter.command.session_state(), SessionState::NeedsResync);
+        assert_eq!(enter.confirmation.as_ref().unwrap().current_line().trim_end(), "zebra-lab#");
+        assert_eq!(session.prompt().kind(), PromptKind::NetworkConfiguration);
+        assert_eq!(session.state(), SessionState::Ready);
+        assert!(session.transition_mode(CliMode::Configuration, opts).await.is_err());
+        let show = session.execute("show", opts).await.unwrap();
+        assert!(show.completed());
+        assert_eq!(show.output(), "");
+        let exit = session.transition_mode(CliMode::Operational, opts).await.unwrap();
+        assert!(exit.confirmed());
+        assert_eq!(session.prompt().text(), "zebra-lab>");
+        assert_eq!(session.prompt().kind(), PromptKind::NetworkUser);
+        assert_eq!(session.state(), SessionState::Ready);
+        assert!(session.execute("show ip route", opts).await.unwrap().completed());
+        assert_eq!(server.commands().join("|"), "|configure||show|exit||show ip route");
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn failed_mode_transitions_do_not_publish_a_new_prompt_or_allow_reuse() {
+    use router_connect_rs::{VendorSession, CommandOptions, CompletionMode, CompletionReason, CliMode,
+        TransitionOutcome, SessionState, vendors::zebra_rs::ZebraRsDriver};
+    use mock_ssh::MockVendor::*;
+    for (vendor, outcome, expected_probe) in [
+        (ZebraRsModeRejected, TransitionOutcome::CommandFailed, false),
+        (ZebraRsModeWrongHost, TransitionOutcome::CommandFailed, false),
+        (ZebraRsModeUnstable, TransitionOutcome::ConfirmationFailed, true),
+    ] {
+        let (server, mut cli) = vendor_transport(vendor).await;
+        {
+            let mut session = VendorSession::discover(&mut cli, &ZebraRsDriver, discovery_options()).await.unwrap();
+            let opts = CommandOptions { timeout: Duration::from_secs(2), ..command_options(CompletionMode::Hybrid) };
+            let report = session.transition_mode(CliMode::Configuration, opts).await.unwrap();
+            assert_eq!(report.outcome, outcome);
+            assert_eq!(report.confirmation.is_some(), expected_probe);
+            if vendor == ZebraRsModeRejected { assert_eq!(report.command.reason(), CompletionReason::TransitionRejected); }
+            if vendor == ZebraRsModeWrongHost { assert_eq!(report.command.reason(), CompletionReason::DeadlineExceeded); }
+            assert_eq!(session.state(), SessionState::NeedsResync);
+            assert_eq!(session.prompt().text(), "zebra-lab>");
+            assert!(session.execute("show ip route", opts).await.is_err());
+            assert!(session.transition_mode(CliMode::Configuration, opts).await.is_err());
+            let commands = server.commands();
+            assert_eq!(commands.join("|"), if expected_probe { "|configure|" } else { "|configure" });
+        }
+        cli.disconnect(Duration::from_secs(5)).await.unwrap();
+        server.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn ordinary_execute_does_not_adopt_changed_prompt() {
+    use router_connect_rs::{VendorSession, CommandOptions, CompletionMode, CompletionReason, SessionState,
+        vendors::zebra_rs::ZebraRsDriver};
+    let (server, mut cli) = vendor_transport(mock_ssh::MockVendor::ZebraRs).await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &ZebraRsDriver, discovery_options()).await.unwrap();
+        let opts = CommandOptions { timeout: Duration::from_secs(1), ..command_options(CompletionMode::Hybrid) };
+        let report = session.execute("configure", opts).await.unwrap();
+        assert_eq!(report.reason(), CompletionReason::DeadlineExceeded);
+        assert_eq!(session.prompt().text(), "zebra-lab>");
+        assert_eq!(session.state(), SessionState::NeedsResync);
+        assert_eq!(server.commands().join("|"), "|configure");
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}

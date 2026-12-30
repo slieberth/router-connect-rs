@@ -439,7 +439,8 @@ async fn vendor_fixture(w: &mut BddWorld, name: String) {
     use mock_ssh::MockVendor::*;
     let kind = match name.as_str() {
         "linux" => Linux, "eos" => Eos, "ios" => Ios, "junos" => Junos,
-        "frr" => Frr, "sonic" => Sonic, "zebra-rs" => ZebraRs, "eos-rejected" => EosRejected,
+        "frr" => Frr, "sonic" => Sonic, "zebra-rs" => ZebraRs, "zebra-rejected" => ZebraRsModeRejected,
+        "zebra-unstable" => ZebraRsModeUnstable, "zebra-wrong-host" => ZebraRsModeWrongHost, "eos-rejected" => EosRejected,
         "eos-config" => EosConfig, "eos-timeout" => EosTimeout,
         _ => panic!("Unknown vendor fixture"),
     };
@@ -543,6 +544,18 @@ fn pager_advanced(w: &mut BddWorld, minimum: u32) {
     let count = stdout.lines().find_map(|line| line.strip_prefix("Pager advances: "))
         .and_then(|n| n.parse::<u32>().ok());
     w.check("Then pager advanced", count.is_some_and(|n| n >= minimum), "Pager did not advance");
+}
+
+#[when("I execute a Zebra-RS configuration mode cycle")]
+async fn mode_cycle(w: &mut BddWorld) {
+    let live = w.mock.is_none();
+    assert!(!live || env::var("RC_BDD_ZEBRA_RS").ok().as_deref() == Some("1"));
+    let mut args = w.ssh_args(w.key.as_ref().unwrap(), w.fingerprint.as_deref().unwrap());
+    if live { args.extend(cli_args(&["--port", "2222"])); }
+    args.extend(cli_args(&["--execute", "zebra-rs", "--enter-config", "--exit-config",
+        "--command", "show", "--completion", "hybrid", "--timeout", "4", "--prompt-quiet-ms", "200"]));
+    w.command = Some("show".into());
+    invoke(w, "When I execute a Zebra-RS configuration mode cycle", args).await;
 }
 
 #[tokio::main]

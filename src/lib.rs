@@ -11,3 +11,4 @@ pub use engine::command::{CommandOptions, CommandResult, CommandSession, Complet
 pub use vendors::{VendorDriver, VendorSession, PreparationOptions, PreparationKind,
     PreparationStep, PreparationState, PreparationOutcome, PreparationRecord, PreparationReport};
 pub use engine::pager::{PagerAction, PagerOptions, PagerProfile, PagerStats};
+pub use engine::mode::{CliMode, ModeTransitionPlan, ModeTransitionResult, TransitionOutcome, validate_transition_options};

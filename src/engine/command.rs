@@ -6,6 +6,7 @@ use crate::{
     CliTransport, ReadEvent, TerminalLimits, TerminalParser, EchoCapture, EchoLayout,
     EchoPolicy, EchoStatus, Prompt, PromptTracker, DiscoveryOptions, ProbeNewline,
     vendors::PromptProfile, PagerAction, PagerOptions, PagerProfile, PagerStats,
+    ModeTransitionPlan, ModeTransitionResult, TransitionOutcome, validate_transition_options, prompt_candidate,
 };
 use anyhow::{Context, Result, ensure};
 use std::time::Duration;
@@ -33,6 +34,7 @@ pub enum CompletionReason {
     TransportError,
     CaptureError,
     PagerLimitExceeded,
+    TransitionRejected,
 }
 
 impl CompletionReason {
@@ -176,18 +178,94 @@ impl<'a> CommandSession<'a> {
     /// Once the send is attempted, completion and I/O failures are represented
     /// as a structured result and retained capture. No implicit retries.
     pub async fn execute(&mut self, command: &str, options: CommandOptions) -> Result<CommandResult> {
-        self.execute_inner(command, options, None).await
+        self.execute_inner(command, options, None, None).await
     }
 
     /// Opt-in pager interaction for an explicitly selected profile.
     pub async fn execute_paged(&mut self, command: &str, options: CommandOptions,
         profile: &dyn PagerProfile, pager: PagerOptions) -> Result<CommandResult> {
         pager.validate(options)?;
-        self.execute_inner(command, options, Some((profile, pager))).await
+        self.execute_inner(command, options, Some((profile, pager)), None).await
+    }
+
+    /// Execute a vendor-approved, explicit transition. Do not send a blank
+    /// probe on an old/unexpected prompt or while a command is still running.
+    pub(crate) async fn transition(&mut self, plan: ModeTransitionPlan,
+        profile: &dyn PromptProfile, options: CommandOptions) -> Result<ModeTransitionResult> {
+        validate_transition_options(options)?;
+        ensure!(self.state == SessionState::Ready, "command session is not ready");
+        ensure!(plan.expected != self.prompt, "mode transition requires a different exact prompt");
+        ensure!(Prompt::candidate(plan.expected.text(), profile).as_ref() == Some(&plan.expected),
+            "invalid expected transition prompt");
+        let previous = self.prompt.clone();
+        let deadline = Instant::now().checked_add(options.timeout).context("transition deadline overflow")?;
+        let command = self.execute_inner(&plan.command, options, None, Some((&plan.expected, deadline))).await?;
+        let mut report = ModeTransitionResult {
+            previous, expected: plan.expected, command, confirmation: None,
+            outcome: TransitionOutcome::CommandFailed, session_state: self.state, error: None,
+        };
+        // Provisional target match does NOT enable reuse.
+        if report.command.reason() != CompletionReason::PromptAndIdle {
+            return Ok(report);
+        }
+        report.outcome = TransitionOutcome::ConfirmationFailed;
+        let mut confirmation = TerminalParser::with_limits(options.limits);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let probe = if remaining > options.prompt_quiet {
+            self.transport.write(options.newline.bytes(), remaining).await
+        } else {
+            Err(anyhow::anyhow!("insufficient transition budget for confirmation"))
+        };
+        if let Err(e) = probe {
+            report.error = Some(e.to_string());
+            return Ok(report);
+        }
+        let mut last_data: Option<Instant> = None;
+        loop {
+            let now = Instant::now();
+            if now >= deadline { report.error = Some("transition confirmation deadline exceeded".into()); break; }
+            let mut wake_at = deadline;
+            if let (Some(last), Some(candidate)) = (last_data, prompt_candidate(&confirmation, profile)) {
+                let elapsed = now.saturating_duration_since(last);
+                if elapsed >= options.prompt_quiet {
+                    if candidate == report.expected {
+                        self.prompt = candidate;
+                        self.rendered_prompt = confirmation.current_line();
+                        self.state = SessionState::Ready;
+                        report.outcome = TransitionOutcome::Confirmed;
+                    } else {
+                        report.error = Some("unexpected prompt during transition confirmation".into());
+                    }
+                    break;
+                }
+                wake_at = wake_at.min(now + (options.prompt_quiet - elapsed)
+                    .min(deadline.saturating_duration_since(now)));
+            }
+            match self.transport.read(wake_at.saturating_duration_since(Instant::now())).await {
+                Ok(ReadEvent::Data(data)) if !data.is_empty() => {
+                    if let Err(e) = confirmation.push(&data) { report.error = Some(e.to_string()); break; }
+                    last_data = Some(Instant::now());
+                }
+                Ok(ReadEvent::Data(_)) | Ok(ReadEvent::Timeout) => {}
+                Ok(ReadEvent::Closed) => {
+                    self.state = SessionState::Closed;
+                    report.error = Some("SSH channel closed during transition confirmation".into());
+                    break;
+                }
+                Ok(ReadEvent::ExtendedData { .. }) => {
+                    report.error = Some("unexpected extended SSH data during transition confirmation".into());
+                    break;
+                }
+                Err(e) => { report.error = Some(e.to_string()); break; }
+            }
+        }
+        report.confirmation = Some(confirmation);
+        report.session_state = self.state;
+        Ok(report)
     }
 
     async fn execute_inner(&mut self, command: &str, options: CommandOptions,
-        pager: Option<(&dyn PagerProfile, PagerOptions)>) -> Result<CommandResult> {
+        pager: Option<(&dyn PagerProfile, PagerOptions)>, transition: Option<(&Prompt, Instant)>) -> Result<CommandResult> {
         ensure!(self.state == SessionState::Ready, "command session is not ready; reconnect or resynchronize explicitly");
         options.validate()?;
         let layout = if options.accept_prompt_prefix {
@@ -195,7 +273,11 @@ impl<'a> CommandSession<'a> {
         } else { EchoLayout::Bare };
         let mut capture = EchoCapture::with_limits(command, options.echo_policy, layout, options.limits)?;
         let started = Instant::now();
-        let deadline = started.checked_add(options.timeout).context("command deadline overflow")?;
+        let deadline = match transition {
+            Some((_, deadline)) => deadline,
+            None => started.checked_add(options.timeout).context("command deadline overflow")?,
+        };
+        let expected = transition.map(|(target, _)| (*target).clone()).unwrap_or_else(|| self.prompt.clone());
         // Pessimistic state before the first await: cancellation cannot
         // accidentally make a partially sent or executed command reusable.
         self.state = SessionState::NeedsResync;
@@ -231,8 +313,18 @@ impl<'a> CommandSession<'a> {
                 }
                 if capture.accepted() {
                     if let Some(last) = last_data {
-                        let matched = self.prompt.matches(capture.terminal());
+                        let matched = expected.matches(capture.terminal());
                         let elapsed = now.saturating_duration_since(last);
+                        // A quiet old prompt signals a rejected/no-op transition.
+                        // Do not probe it or publish it as a new ready session.
+                        if transition.is_some() && self.prompt.matches(capture.terminal()) {
+                            if elapsed >= options.prompt_quiet {
+                                error = Some("mode transition returned the previous prompt".into());
+                                break CompletionReason::TransitionRejected;
+                            }
+                            wake_at = wake_at.min(now + (options.prompt_quiet - elapsed)
+                                .min(deadline.saturating_duration_since(now)));
+                        }
                         // Only a verified echo, a quiet exact vendor marker and
                         // new raw bytes may authorize a pager-control byte.
                         if !matched && capture.status() == EchoStatus::Verified
@@ -310,7 +402,7 @@ impl<'a> CommandSession<'a> {
         };
 
         // Observe prompt before finish() can drop incomplete ANSI/UTF-8 state.
-        let prompt_matched = self.prompt.matches(capture.terminal());
+        let prompt_matched = expected.matches(capture.terminal());
         let matched_line = prompt_matched.then(|| capture.terminal().current_line());
         if reason != CompletionReason::CaptureError {
             if let Err(e) = capture.finish() {
@@ -322,7 +414,7 @@ impl<'a> CommandSession<'a> {
         // Immediate prompt mode may leave a delayed suffix in the channel.
         // Timing without a known prompt may return while a command is running.
         // Reuse only after both prompt identity and a full silence interval.
-        if final_prompt.is_some() && matches!(reason, CompletionReason::PromptAndIdle | CompletionReason::Idle) {
+        if transition.is_none() && final_prompt.is_some() && matches!(reason, CompletionReason::PromptAndIdle | CompletionReason::Idle) {
             self.rendered_prompt = final_prompt.as_ref().unwrap().clone();
             self.state = SessionState::Ready;
         }
