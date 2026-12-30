@@ -1,4 +1,4 @@
-# router-connect-rs — v0.8.0
+# router-connect-rs — v0.9.0 (development)
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -26,6 +26,7 @@ describes stream framing, not device CLI success or a remote exit status.
 | 0.6.2 | Opt-in bounded pager continuation for Zebra-RS vt100 |
 | 0.7.0 | Explicit CLI mode transitions and confirmed prompt renegotiation |
 | 0.8.0 | Interactive jump-host context stack and verified real Zebra-RS redispatch |
+| 0.9.0 | Bounded concurrent device sessions and structured results (pending validation) |
 
 The default regression suite requires no external router. Manual interoperability
 has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
@@ -64,7 +65,7 @@ Replace the example fingerprint below with the verified value. If the server
 negotiates a different key, verify and supply that key's fingerprint as well
 using another --fingerprint. Never trust a scan of an unverified network
 connection alone. Host certificates, SSH agent, password+MFA and keyboard-interactive
-authentication are not supported in v0.8.0.
+authentication are not supported in v0.9.0.
 
 ## Test 1 — Linux
 
@@ -115,12 +116,7 @@ Validation for this change (on the lab VM):
 
 ## Roadmap
 
-| Planned version | Scope |
-| --- | --- |
-| 0.9.0 | Concurrent device sessions |
-
-These are planned milestones, not implemented features. Nested interactive
-authentication, ProxyJump, SSH agent
+Nested interactive authentication, ProxyJump, SSH agent
 authentication, structured responses and YAML integration remain candidates for
 subsequent work.
 
@@ -778,6 +774,134 @@ Manual real jump-host validation on 2026-12-30:
 The complete routing table was returned without command echo or prompt.
 345 ms is the application command duration, not total round-trip duration.
 The new opt-in automated scenario RC-106 lives in `tests/features_jump` and
-must be run before tagging this release. See [test commands](tests/README.md#real-jump-host-rc-106-opt-in).
+passed on the lab VM (1 scenario, 11 steps) before the v0.8.0 tag. See [test commands](tests/README.md#real-jump-host-rc-106-opt-in).
 The nested SSH host key was verified with the dedicated OpenSSH config;
 router-connect-rs pins the outer SSH host fingerprint independently.
+
+## Concurrent Device Sessions (0.9.0)
+
+```mermaid
+flowchart TD
+    A["Application: Vec of SessionJob"] --> B["SessionManager bounded concurrency"]
+    B --> C["Linux / fresh SSH and PTY"]
+    B --> D["Zebra-RS / fresh SSH and PTY"]
+    B --> E["Linux to Zebra-RS jump / fresh SSH and PTY"]
+    C --> F["SessionReport in input order"]
+    D --> F
+    E --> F
+```
+
+The manager orchestrates independent async device jobs with a configurable
+limit per batch. It does not pipeline commands in a PTY, cache connections,
+or share transport/driver/session state. Each job opens its own authenticated
+SSH connection and uses the existing VendorSession command engine.
+The limit includes connection setup and the bounded disconnect attempt.
+
+### API and semantics
+
+- `SessionManager::new(max_concurrent)` rejects zero. Multiple invocations
+  have separate limits; callers requiring a shared global limit should submit
+  one batch or coordinate invocations themselves.
+- `SessionJob::new(id, config, auth, plan)` takes owned connection and auth
+  settings. IDs must be unique and nonempty within the batch; duplicate IDs
+  fail before network I/O. Invalid individual plans return a validation
+  failure without affecting other jobs.
+- `SessionPlan` accepts a sequential list of trusted commands and explicit
+  vendor driver, with optional preparation, one jump round trip and pager.
+  All application commands require Hybrid completion and verified echo.
+  Existing mode transitions and multiple nested context control remain
+  available in the lower-level VendorSession API, not as batch plan stages.
+- `run(jobs, &cancellation)` returns exactly one structured SessionReport
+  per job, in original input order. Reports retain completed command
+  results (including raw/normalized output and framing state), known CLI
+  rejection, enter/return and preparation results when returned by the
+  engine, last confirmed identity and cleanup diagnostics. No credentials
+  or connection settings are copied to reports.
+- Separate command/connect/discovery budgets remain in force. The
+  additional session timeout (default 60 s) begins upon admission, not
+  submission, and includes all work before disconnect. Cleanup has a
+  separate two-second maximum. Elapsed time is measured starting at
+  admission and includes cleanup, not queue waiting.
+- A framing failure or known device rejection stops subsequent commands in
+  that job. A rejected or failed nested job is disconnected rather than
+  automatically issuing a return or recovery command. Unknown device errors
+  or exit status cannot be inferred merely from successful framing.
+- A cancellation handle clones the same one-shot signal. Call `cancel()`
+  to stop queued and active work; await the batch to receive reports and
+  allow the bounded disconnect attempts. Pending jobs do not connect.
+  Successfully completed command records remain; a command interrupted
+  mid-operation by total deadline or cancellation has no returned capture.
+  A completed engine-level deadline result does retain partial output.
+  Interrupted connected work is conservatively marked NeedsResync.
+- Caller-driven cancellation does not guarantee that a remote command stops
+  executing or roll back changes. Connecting futures may be dropped before a
+  transport is available for explicit disconnect, and a running blocking
+  key-load operation cannot necessarily be interrupted. Dropping the entire
+  batch future cannot await async cleanup; prefer cooperative cancellation.
+  Returned operation errors are isolated; a panic in user-supplied driver
+  code is not caught. There are no detached manager-owned worker tasks.
+- `succeeded()` means all planned operations completed, with no known
+  vendor rejection or reported disconnect error. Last state is a snapshot
+  before disconnect, not a reusable session. Outputs and command text may
+  be sensitive; reports deliberately do not implement Debug or Display.
+
+```rust
+use router_connect_rs::{BatchCancellation, SessionJob, SessionManager, SessionPlan,
+    vendors::linux::LinuxDriver};
+
+// Each job has its own ConnectConfig and AuthMethod, supplied by the caller.
+let plan = SessionPlan::new(&LinuxDriver, vec!["whoami".into(), "uname -s".into()]);
+let job = SessionJob::new("linux-01", connect_config, auth_method, plan);
+let cancellation = BatchCancellation::new();
+let manager = SessionManager::new(5)?;
+let reports = manager.run(vec![job], &cancellation).await?;
+for report in &reports {
+    println!("{}: {:?}", report.id, report.outcome);
+}
+```
+
+The caller can move a clone of the cancellation handle into its own control
+task and call `cancel()` while the batch is running. It should still await
+the manager result. The sample below does not install a Ctrl-C handler.
+
+### Local real-device example
+
+The existing Linux and Zebra-RS lab accounts and persistent jump-key setup
+must already work. This example uses three independent jobs: Linux commands,
+direct Zebra-RS routing table, and the same routing table via the Linux jump
+host. Use only the disposable loopback lab. Each job has its own connection.
+Set the verified fingerprints from their trusted local consoles (do not
+trust an unverified network scan):
+
+```bash
+export RC_LAB_KEY="$HOME/.ssh/bdd_lab_ed25519"
+export RC_LAB_LINUX_FP="$(ssh-keygen -lf     /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')"
+export RC_LAB_ZEBRA_FP="$(sudo docker exec zebra-ssh-lab     ssh-keygen -lf /etc/ssh/hostkeys/ssh_host_ed25519_key.pub | awk '{print $2}')"
+
+cargo run --example concurrent_lab -- 2
+```
+
+Argument 2 means at most two concurrent sessions. The example prints escaped
+payloads and structured outcome summaries in input order and exits nonzero
+if any report failed. It does not modify router configuration.
+
+### Regression
+
+```bash
+unset RC_BDD_JUMP RC_BDD_ZEBRA_RS RC_BDD_LIVE
+cargo check --all-targets
+cargo test --test concurrent_sessions
+cargo test --test cucumber -- --tags @concurrent
+cargo test
+```
+
+Seven offline BDD scenarios RC-110–116 share actual embedded-SSH contract
+tests with the integration test target. Two concurrent no-prompt commands
+are observed at independent mock servers before cancellation; a third
+queued server must not accept a connection. Other tests cover input/command
+ordering, isolated host-key/command/device errors, session deadline,
+queue-time budget, jump plus pager, and invalid or pre-cancelled jobs.
+The v0.8.0 release passed 69 offline BDD scenarios, five direct live
+Zebra-RS scenarios (53 steps) and RC-106 (11 steps), and was pushed and tagged.
+Compilation and runtime validation of the v0.9.0 patch and the new live
+concurrency example are pending on the lab VM.

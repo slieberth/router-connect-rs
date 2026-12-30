@@ -7,7 +7,7 @@ use russh::{
     keys::{Algorithm, HashAlg, PrivateKey},
     server::{self, Auth, ChannelOpenHandle, Msg, Session, VerifiedPublicKey},
 };
-use std::{path::Path, sync::{Arc, Mutex}, time::Duration};
+use std::{path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, time::Duration};
 use tempfile::NamedTempFile;
 use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::{sleep, timeout}};
 use uuid::Uuid;
@@ -41,6 +41,7 @@ pub struct MockServer {
     task: Option<JoinHandle<()>>,
     commands: Arc<Mutex<Vec<String>>>,
     pager_inputs: Arc<Mutex<Vec<u8>>>,
+    accepted: Arc<AtomicBool>,
 }
 
 impl MockServer {
@@ -89,11 +90,14 @@ impl MockServer {
 
         // One independent connection per scenario. Binding precedes returning
         // the fixture, so no sleeps, fixed ports or check-then-bind race.
+        let accepted = Arc::new(AtomicBool::new(false));
+        let accepted_signal = accepted.clone();
         let task = tokio::spawn(async move {
             let stream = tokio::select! {
                 accepted = listener.accept() => match accepted { Ok((stream, _)) => stream, Err(_) => return },
                 _ = &mut shutdown => return,
             };
+            accepted_signal.store(true, Ordering::SeqCst);
             drop(listener);
             let session = tokio::select! {
                 result = server::run_stream(config, stream, handler) => match result { Ok(session) => session, Err(_) => return },
@@ -111,13 +115,15 @@ impl MockServer {
                 }
             }
         });
-        Ok(Self { addr, fingerprint, password, client_key: key_file, stop: Some(stop), task: Some(task), commands, pager_inputs })
+        Ok(Self { addr, fingerprint, password, client_key: key_file, stop: Some(stop), task: Some(task), commands, pager_inputs, accepted })
     }
 
     pub fn port(&self) -> u16 { self.addr.port() }
     pub fn fingerprint(&self) -> &str { &self.fingerprint }
     pub fn key_path(&self) -> &Path { self.client_key.path() }
     pub fn password(&self) -> &str { &self.password }
+    #[allow(dead_code)]
+    pub fn accepted_connection(&self) -> bool { self.accepted.load(Ordering::SeqCst) }
     pub fn commands(&self) -> Vec<String> { self.commands.lock().unwrap().clone() }
     pub fn pager_inputs(&self) -> Vec<u8> { self.pager_inputs.lock().unwrap().clone() }
 

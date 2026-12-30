@@ -308,5 +308,35 @@ marker, completed framing and clean routing payload. The parent prompt
 defaults to `tester@bngblaster:~$`; set RC_BDD_PROMPT if deliberately using
 another canonical Linux prompt. RC-106 is separate from the five direct
 Zebra-RS tests and the default offline tests. Do not select multiple live
-lab modes at once. The manual evidence is verified; the new automated
-scenario must still be run on the lab VM.
+lab modes at once. The automated scenario passed on the lab VM (11 steps) before tagging v0.8.0.
+
+## Concurrent sessions (0.9.0)
+
+```bash
+unset RC_BDD_JUMP RC_BDD_ZEBRA_RS RC_BDD_LIVE
+cargo check --all-targets
+cargo test --test concurrent_sessions -- --nocapture
+cargo test --test cucumber -- --tags @concurrent
+cargo test
+```
+
+The Rust integration suite and seven new Cucumber scenarios share the
+contract helpers in `tests/support/concurrency.rs`. Each device fixture
+binds a different ephemeral loopback port with independently generated
+SSH keys; no external lab or Docker is required.
+
+| Scenario | Contract |
+| --- | --- |
+| RC-110 | Input-order results and ordered commands on independent PTYs |
+| RC-111 | Observe two live outstanding commands; queued third accepts no connection on cancellation |
+| RC-112 | Host-key, framing and vendor rejection errors do not stop healthy jobs |
+| RC-113 | Session deadline interrupts work and preserves completed results |
+| RC-114 | Queue wait does not consume session budget |
+| RC-115 | Independent jump and pager handling |
+| RC-116 | Invalid plans, duplicate IDs and pre-cancel do not connect |
+
+These use real outer SSH connections but scripted device responses, not
+real nested OpenSSH or routing daemons. For the live parallel lab example
+see [Concurrent Device Sessions](../README.md#local-real-device-example).
+Retest the independent five Zebra-RS scenarios and RC-106 after the full
+offline suite. No live batch test is run by default.

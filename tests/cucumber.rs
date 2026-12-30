@@ -1,4 +1,6 @@
 mod mock_ssh;
+#[path = "support/concurrency.rs"]
+mod concurrency;
 
 #[path = "fixtures/terminal.rs"]
 mod terminal_fixtures;
@@ -23,6 +25,7 @@ const LOGIN_OK: &str = "SSH authenticated; PTY and shell accepted.";
 #[derive(Default, cucumber::World)]
 struct BddWorld {
     output: Option<Output>,
+    concurrency_result: Option<Result<(), String>>,
     terminal_fixture: Option<&'static terminal_fixtures::Fixture>,
     terminal: Option<TerminalParser>,
     prompt_transport: Option<CliTransport>,
@@ -640,6 +643,29 @@ fn real_jump_payload(w: &mut BddWorld) {
         });
     w.check("Then nested routing payload contains the lab routes without echo, prompt or pager markers",
         valid, "Incomplete or contaminated nested route payload");
+}
+
+#[given("the embedded concurrent SSH fixture suite")]
+fn concurrent_fixture_suite(w: &mut BddWorld) {
+    w.check("Given the embedded concurrent SSH fixture suite",
+        w.mock.is_none(), "Concurrency scenarios own separate fixtures");
+}
+
+#[when(regex = r#"^I run the concurrent session case "(.+)"$"#)]
+async fn concurrent_session_case(w: &mut BddWorld, case: String) {
+    let start = allure::now_ms();
+    w.concurrency_result = Some(concurrency::run_case(&case).await.map_err(|error| error.to_string()));
+    w.record(&format!("When I run concurrent session case {case}"), start, true, "");
+}
+
+#[then("the concurrent session contract holds")]
+fn concurrent_contract(w: &mut BddWorld) {
+    let error = match w.concurrency_result.as_ref() {
+        Some(Ok(())) => String::new(),
+        Some(Err(error)) => error.clone(),
+        None => "Concurrent case did not run".into(),
+    };
+    w.check("Then the concurrent session contract holds", error.is_empty(), &error);
 }
 
 #[tokio::main]

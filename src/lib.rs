@@ -13,3 +13,6 @@ pub use vendors::{VendorDriver, VendorSession, PreparationOptions, PreparationKi
 pub use engine::pager::{PagerAction, PagerOptions, PagerProfile, PagerStats};
 pub use engine::mode::{CliMode, ModeTransitionPlan, ModeTransitionResult, TransitionOutcome, validate_transition_options};
 pub use vendors::{JumpPlan, MAX_CONTEXT_DEPTH};
+pub mod session_manager;
+pub use session_manager::{BatchCancellation, SessionManager, SessionJob, SessionPlan,
+    SessionPhase, SessionOutcome, SessionReport, SessionCommandRecord};
