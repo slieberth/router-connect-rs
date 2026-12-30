@@ -1,6 +1,6 @@
 [package]
 name = "router-connect-rs"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 description = "Async network device CLI transport prototype"
 
@@ -16,7 +16,9 @@ cucumber = "=0.23.0"
 futures = "0.3"
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
-tokio = { version = "1", features = ["process"] }
+tokio = { version = "1", features = ["process", "net", "sync"] }
+rand = "0.10"
+tempfile = "3"
 
 [[test]]
 name = "cucumber"

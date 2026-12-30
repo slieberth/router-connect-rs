@@ -1,4 +1,4 @@
-# router-connect-rs — Phase 1 (0.1.1)
+# router-connect-rs — Phase 1 (0.1.2)
 
 Standalone Rust library plus CLI diagnostics for an authenticated interactive
 SSH PTY session. The transport preserves data and extended-data bytes; the

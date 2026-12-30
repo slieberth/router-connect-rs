@@ -1,3 +1,5 @@
+mod mock_ssh;
+
 #[path = "bdd/allure.rs"]
 mod allure;
 
@@ -15,6 +17,7 @@ const LOGIN_OK: &str = "SSH authenticated; PTY and shell accepted.";
 #[derive(Default, cucumber::World)]
 struct BddWorld {
     output: Option<Output>,
+    mock: Option<mock_ssh::MockServer>,
     command: Option<String>,
     key: Option<PathBuf>,
     fingerprint: Option<String>,
@@ -68,6 +71,9 @@ impl BddWorld {
         let mut args: Vec<OsString> = ["--host", "127.0.0.1", "--username", "tester", "--fingerprint", fingerprint, "--key"]
             .into_iter().map(OsString::from).collect();
         args.push(key.as_os_str().to_owned());
+        if let Some(mock) = &self.mock {
+            args.extend([OsString::from("--port"), OsString::from(mock.port().to_string())]);
+        }
         args
     }
 
@@ -87,8 +93,12 @@ impl BddWorld {
         if self.command.as_deref() == lines.first().map(String::as_str) && !lines.is_empty() {
             lines.remove(0);
         }
-        if lines.last().is_some_and(|line| line == &expected_prompt()) { lines.pop(); }
+        if lines.last().is_some_and(|line| line == &self.expected_prompt()) { lines.pop(); }
         lines
+    }
+
+    fn expected_prompt(&self) -> String {
+        if self.mock.is_some() { mock_ssh::PROMPT.to_owned() } else { expected_prompt() }
     }
 
     // Attach command output, not login banners/MOTD; no key contents or credentials.
@@ -142,6 +152,20 @@ fn local_account(w: &mut BddWorld) {
         "Set RC_BDD_LIVE=1, RC_BDD_KEY and independently verified RC_BDD_FINGERPRINT");
     w.key = key;
     w.fingerprint = fp;
+}
+
+#[given("an embedded SSH mock server")]
+async fn embedded_mock(w: &mut BddWorld) {
+    let start = allure::now_ms();
+    match mock_ssh::MockServer::start().await {
+        Ok(server) => {
+            w.key = Some(server.key_path().to_path_buf());
+            w.fingerprint = Some(server.fingerprint().to_owned());
+            w.mock = Some(server);
+            w.record("Given an embedded SSH mock server", start, true, "");
+        }
+        Err(_) => w.record("Given an embedded SSH mock server", start, false, "Cannot start embedded mock SSH server"),
+    }
 }
 
 #[when("I request help")]
@@ -214,9 +238,9 @@ fn line_absent(w: &mut BddWorld, line: String) {
 #[then("the capture ended on idle")]
 fn ended_on_idle(w: &mut BddWorld) { w.check("Then the capture ended on idle", w.stdout().contains("--- command stream (Idle,"), "Expected idle completion"); }
 #[then("the final shell prompt is present")]
-fn prompt_present(w: &mut BddWorld) { w.check("Then the final shell prompt is present", w.command_lines().last() == Some(&expected_prompt()), "Expected prompt missing"); }
+fn prompt_present(w: &mut BddWorld) { w.check("Then the final shell prompt is present", w.command_lines().last() == Some(&w.expected_prompt()), "Expected prompt missing"); }
 #[then("the final shell prompt is absent")]
-fn prompt_absent(w: &mut BddWorld) { w.check("Then the final shell prompt is absent", !w.command_lines().is_empty() && w.command_lines().last() != Some(&expected_prompt()), "Unexpected prompt or missing stream"); }
+fn prompt_absent(w: &mut BddWorld) { w.check("Then the final shell prompt is absent", !w.command_lines().is_empty() && w.command_lines().last() != Some(&w.expected_prompt()), "Unexpected prompt or missing stream"); }
 #[then("the command payload is empty")]
 fn empty_payload(w: &mut BddWorld) { w.check("Then the command payload is empty", w.payload_lines().is_empty(), "Unexpected command payload"); }
 
@@ -232,6 +256,10 @@ async fn main() {
         .after(move |feature, _rule, scenario, event, world| {
             let reports = reports.clone();
             async move {
+                let mut world = world;
+                if let Some(w) = world.as_deref_mut() {
+                    if let Some(server) = w.mock.take() { server.stop().await.expect("Mock SSH cleanup failed"); }
+                }
                 let status = match event {
                     ScenarioFinished::StepPassed => "passed",
                     ScenarioFinished::StepSkipped => "failed", // fail_on_skipped is enabled

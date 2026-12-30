@@ -10,7 +10,7 @@ by slieberth/rust-network-bdd (Gherkin, Cucumber, Allure).
 cargo test --test cucumber
 cargo test --test cucumber -- --tags @cli
 ```
-Only offline scenarios are discovered by default. These also run with ordinary
+Only self-contained scenarios (offline CLI and embedded SSH) are discovered by default. These also run with ordinary
 `cargo test`. The test dependencies are dev-dependencies.
 
 ## Local integration lab (explicit opt-in)
@@ -46,3 +46,20 @@ npx --yes allure@3 open allure-report --port 8088
 ```
 The report CLI is optional; the Rust BDD runner does not require Node. Node and
 Allure CLI are needed only to render the interactive HTML report.
+
+## Embedded mock SSH fixture (0.1.2)
+
+```bash
+cargo test --test mock_transport
+cargo test --test cucumber -- --tags @mock
+```
+
+The embedded fixture runs on a dynamic loopback TCP port and uses a fresh host
+key, authorized client key and random test password. The temporary client key
+is automatically removed. No real shell is launched. The mock command
+dictionary sends predefined chunks with configurable relative delays; actual
+SSH packet boundaries may differ from writes. The default BDD run now covers
+offline CLI and embedded SSH scenarios without external credentials. The live
+OpenSSH scenarios remain opt-in for independent interoperability coverage.
+The fixture is intentionally single-session and single-in-flight-command;
+additional vendor profiles and interactive state machines are future work.
