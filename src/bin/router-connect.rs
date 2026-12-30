@@ -2,7 +2,7 @@ use anyhow::{Result, bail, ensure};
 use clap::{Parser, ValueEnum};
 use router_connect_rs::{AuthMethod, CliTransport, ConnectConfig, ReadEvent,
     DiscoveryOptions, ProbeNewline, PromptTracker, EchoCapture, EchoLayout, EchoPolicy, EchoWaitEnd,
-    CommandOptions, CompletionMode, VendorSession, VendorDriver, PreparationOptions, PagerOptions, CliMode, ModeTransitionResult, validate_transition_options,
+    CommandOptions, CompletionMode, VendorSession, VendorDriver, PreparationOptions, PagerOptions, CliMode, ModeTransitionResult, validate_transition_options, JumpPlan,
     vendors::{PromptProfile, linux::LinuxDriver, network_cli::GenericNetworkDriver,
         junos::JunosDriver, eos::EosDriver, ios::IosDriver, frr::FrrDriver, sonic::SonicDriver,
         zebra_rs::ZebraRsDriver}};
@@ -90,6 +90,18 @@ struct Args {
     /// Execute a command with the selected prompt profile and completion policy.
     #[arg(long, value_enum, requires = "command", conflicts_with = "discover_prompt")]
     execute: Option<PromptDriver>,
+    /// Trusted single-line command entering a preauthorized nested CLI.
+    #[arg(long, requires_all = ["execute", "jump_vendor", "jump_prompt", "jump_return_command"])]
+    jump_command: Option<String>,
+    /// Vendor profile of the target; --execute selects the outer CLI.
+    #[arg(long, value_enum, requires = "jump_command")]
+    jump_vendor: Option<PromptDriver>,
+    /// Exact expected target prompt (not a regex or suffix).
+    #[arg(long, requires = "jump_command")]
+    jump_prompt: Option<String>,
+    /// Trusted command to return to the exact outer prompt.
+    #[arg(long, requires = "jump_command")]
+    jump_return_command: Option<String>,
     /// Run explicitly selected vendor's session-local preparation before the command.
     #[arg(long, requires = "execute")]
     prepare: bool,
@@ -224,6 +236,24 @@ fn print_transition(report: &ModeTransitionResult) {
     }
 }
 
+fn print_context_transition(report: &ModeTransitionResult, session: &VendorSession<'_>) {
+    println!("Context transition: {} -> {}", visible(report.previous.text().as_bytes()), visible(report.expected.text().as_bytes()));
+    println!("Context transition outcome: {:?}", report.outcome);
+    println!("Context transition completion: {:?}", report.command.reason());
+    println!("Context session state: {:?}", session.state());
+    println!("Context depth: {}", session.context_depth());
+    if report.confirmed() {
+        println!("Active vendor: {}", session.vendor());
+        println!("Confirmed context prompt: {}", visible(session.prompt().text().as_bytes()));
+    }
+    if let Some(error) = report.error.as_deref().or_else(|| report.command.error()) {
+        eprintln!("Context transition error: {}", visible(error.as_bytes()));
+    }
+    if !report.confirmed() {
+        eprintln!("Context transition partial payload: {}", visible(report.command.output().as_bytes()));
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -262,13 +292,21 @@ async fn main() -> Result<()> {
         ..Default::default()
     };
     if args.execute.is_some() { command_options.validate()?; }
+    let jump = if let Some(command) = args.jump_command.as_deref() {
+        validate_transition_options(command_options)?;
+        ensure!(!args.enter_config || args.exit_config, "jump requires exit-config when entering configuration mode");
+        Some(JumpPlan::new(command, args.jump_vendor.expect("clap requires jump vendor").vendor(),
+            args.jump_prompt.as_deref().expect("clap requires jump prompt"),
+            args.jump_return_command.as_deref().expect("clap requires jump return command"))?)
+    } else { None };
+    let active_driver = args.jump_vendor.or(args.execute);
     if args.enter_config {
-        ensure!(args.execute.is_some_and(|driver| driver.vendor().supports_mode_transitions()),
+        ensure!(active_driver.is_some_and(|driver| driver.vendor().supports_mode_transitions()),
             "vendor has no verified mode transitions");
         validate_transition_options(command_options)?;
     }
     let pager_options = if args.pager {
-        ensure!(args.execute.is_some_and(|driver| driver.vendor().pager_profile().is_some()),
+        ensure!(active_driver.is_some_and(|driver| driver.vendor().pager_profile().is_some()),
             "vendor has no verified pager profile");
         ensure!(args.terminal == "vt100", "verified Zebra-RS pager profile requires terminal vt100");
         let pager = PagerOptions {
@@ -279,7 +317,7 @@ async fn main() -> Result<()> {
         Some(pager)
     } else { None };
     let preparation_options = if args.prepare {
-        ensure!(!matches!(args.execute, Some(PromptDriver::NetworkCli)),
+        ensure!(!matches!(active_driver, Some(PromptDriver::NetworkCli)),
             "select an explicit vendor before session preparation");
         Some(PreparationOptions {
             disable_paging: !args.skip_paging,
@@ -325,6 +363,12 @@ async fn main() -> Result<()> {
                 quiet_period: prompt_quiet, timeout: limit, newline: command_options.newline,
             }).await?;
             println!("Discovered prompt: {}", visible(session.prompt().text().as_bytes()));
+            let jumped = jump.is_some();
+            if let Some(plan) = jump {
+                let report = session.enter_context(plan, command_options).await?;
+                print_context_transition(&report, &session);
+                ensure!(report.confirmed(), "jump context not confirmed");
+            }
             if let Some(settings) = preparation_options {
                 println!("Vendor: {}", session.vendor());
                 let report = session.prepare(settings, command_options).await?;
@@ -382,6 +426,13 @@ async fn main() -> Result<()> {
             }
             ensure!(outcome.completed(), "command completion failed: {:?}", outcome.reason());
             ensure!(exit_ok, "configuration exit not confirmed");
+            if jumped {
+                ensure!(session.state() == router_connect_rs::SessionState::Ready,
+                    "return not attempted: target context is not ready");
+                let report = session.leave_context(command_options).await?;
+                print_context_transition(&report, &session);
+                ensure!(report.confirmed(), "return context not confirmed");
+            }
             return Ok(());
         }
 

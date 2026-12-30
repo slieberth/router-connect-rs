@@ -3,6 +3,8 @@ pub mod linux;
 pub mod network_cli;
 pub mod junos;
 pub mod driver;
+pub mod context;
+pub use context::{JumpPlan, MAX_CONTEXT_DEPTH};
 pub mod eos;
 pub mod ios;
 pub mod frr;

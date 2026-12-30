@@ -15,12 +15,12 @@ use uuid::Uuid;
 pub use scenario::PROMPT;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MockVendor { Linux, Eos, Ios, Junos, Frr, Sonic, EosRejected, EosConfig, EosTimeout, ZebraRs, ZebraRsModeRejected, ZebraRsModeUnstable, ZebraRsModeWrongHost }
+pub enum MockVendor { Linux, Eos, Ios, Junos, Frr, Sonic, EosRejected, EosConfig, EosTimeout, ZebraRs, ZebraRsModeRejected, ZebraRsModeUnstable, ZebraRsModeWrongHost, Jump }
 
 impl MockVendor {
     fn prompt(self) -> &'static str {
         match self {
-            Self::Linux => PROMPT,
+            Self::Linux | Self::Jump => PROMPT,
             Self::Eos | Self::EosRejected | Self::EosTimeout => "edge01#",
             Self::EosConfig => "edge01(config)#",
             Self::Ios => "ios01#",
@@ -235,6 +235,15 @@ impl server::Handler for MockHandler {
         if self.response.as_ref().is_some_and(|task| !task.is_finished()) { return Err(russh::Error::Disconnect); }
         // Scripted interactive context changes; no nested real SSH process.
         self.prompt = match (self.vendor, command.as_str()) {
+            (MockVendor::Jump, "jump zebra") => "zebra-lab>",
+            (MockVendor::Jump, "jump leaf") => "leaf01#",
+            (MockVendor::Jump, "jump ambiguous") => PROMPT,
+            (MockVendor::Jump, "jump password" | "jump hostkey") => self.prompt,
+            (MockVendor::Jump, "jump wrong") => "wrong-host>",
+            (MockVendor::Jump, "configure") if self.prompt == "zebra-lab>" => "zebra-lab#",
+            (MockVendor::Jump, "exit") if self.prompt == "zebra-lab#" || self.prompt == "leaf01#" => "zebra-lab>",
+            (MockVendor::Jump, "exit") if self.prompt == "zebra-lab>" => PROMPT,
+            (MockVendor::Jump, "wrong return") => "wrong-host>",
             (MockVendor::ZebraRs | MockVendor::ZebraRsModeUnstable, "configure") => "zebra-lab#",
             (MockVendor::ZebraRsModeWrongHost, "configure") => "wrong-host#",
             (MockVendor::ZebraRsModeRejected, "configure") => self.prompt,
@@ -249,10 +258,13 @@ impl server::Handler for MockHandler {
             },
         };
         self.commands.lock().unwrap().push(command.clone());
-        if self.vendor == MockVendor::ZebraRs && command == "show ip route" && self.rows <= 5 {
+        let response_vendor = if self.vendor == MockVendor::Jump && self.prompt.starts_with("zebra-lab") {
+            MockVendor::ZebraRs
+        } else { self.vendor };
+        if response_vendor == MockVendor::ZebraRs && command == "show ip route" && self.rows <= 5 {
             self.pager_page = Some(1);
         }
-        let chunks = scenario::vendor_response(self.vendor, &command, self.prompt, self.rows,
+        let chunks = scenario::vendor_response(response_vendor, &command, self.prompt, self.rows,
             &mut self.paging_off, &mut self.width)
             .unwrap_or_else(|| scenario::response(&command, self.prompt));
         let handle = session.handle();

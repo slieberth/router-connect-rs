@@ -4,7 +4,7 @@ use crate::{
     CommandOptions, CommandResult, CommandSession, CompletionMode, CompletionReason,
     CliTransport, DiscoveryOptions, EchoPolicy, Prompt, PromptKind, SessionState, PagerOptions, PagerProfile, CliMode, ModeTransitionPlan, ModeTransitionResult,
 };
-use super::PromptProfile;
+use super::{PromptProfile, context::{JumpPlan, MAX_CONTEXT_DEPTH}};
 use anyhow::{Result, ensure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,12 +98,21 @@ impl PreparationReport {
     pub fn accepted(&self) -> bool { self.outcome == PreparationOutcome::Prepared }
 }
 
-/// The application may execute unprepared sessions intentionally. Once
-/// preparation is requested, any failure (including cancellation) is sticky.
+struct SuspendedContext<'a> {
+    driver: &'a dyn VendorDriver,
+    prompt: Prompt,
+    preparation: PreparationState,
+    entered: Prompt,
+    return_command: String,
+}
+
+/// One SSH PTY and a stack of confirmed vendor contexts. Preparation is
+/// optional per context; once requested, failure (including cancellation) is sticky.
 pub struct VendorSession<'a> {
     session: CommandSession<'a>,
     driver: &'a dyn VendorDriver,
     preparation: PreparationState,
+    parents: Vec<SuspendedContext<'a>>,
 }
 
 impl<'a> VendorSession<'a> {
@@ -113,7 +122,7 @@ impl<'a> VendorSession<'a> {
         options: DiscoveryOptions,
     ) -> Result<Self> {
         let session = CommandSession::discover(transport, driver.prompt_profile(), options).await?;
-        Ok(Self { session, driver, preparation: PreparationState::NotRequested })
+        Ok(Self { session, driver, preparation: PreparationState::NotRequested, parents: Vec::new() })
     }
 
     pub fn vendor(&self) -> &'static str { self.driver.name() }
@@ -123,6 +132,55 @@ impl<'a> VendorSession<'a> {
         if self.preparation == PreparationState::Failed && self.session.state() == SessionState::Ready {
             SessionState::NeedsResync
         } else { self.session.state() }
+    }
+
+    /// Root context counts as depth 1. In a failed transition these values
+    /// reflect the last confirmed logical stack, not a claim of remote state.
+    pub fn context_depth(&self) -> usize { self.parents.len() + 1 }
+
+    /// Enter a known target CLI through the same PTY. Push the old context
+    /// only after echo, exact target prompt, quiet and independent probe.
+    pub async fn enter_context(&mut self, plan: JumpPlan<'a>, options: CommandOptions)
+        -> Result<ModeTransitionResult> {
+        ensure!(self.state() == SessionState::Ready, "context session is not ready");
+        ensure!(self.context_depth() < MAX_CONTEXT_DEPTH, "maximum context depth exceeded");
+        ensure!(self.prompt().text() != plan.expected.text()
+            && !self.parents.iter().any(|parent| parent.prompt.text() == plan.expected.text()),
+            "jump target prompt is indistinguishable from an active or suspended context");
+        let parent = SuspendedContext {
+            driver: self.driver,
+            prompt: self.prompt().clone(),
+            preparation: self.preparation,
+            entered: plan.expected.clone(),
+            return_command: plan.return_command,
+        };
+        let report = self.session.transition(
+            ModeTransitionPlan { command: plan.command, expected: plan.expected },
+            plan.driver.prompt_profile(), options).await?;
+        if report.confirmed() {
+            self.parents.push(parent);
+            self.driver = plan.driver;
+            self.preparation = PreparationState::NotRequested;
+        }
+        Ok(report)
+    }
+
+    /// Return exactly one level. Require the exact prompt at which the
+    /// current context was entered (e.g. leave configuration mode first).
+    /// Never send an exit at the root or on an unconfirmed session.
+    pub async fn leave_context(&mut self, options: CommandOptions) -> Result<ModeTransitionResult> {
+        ensure!(self.state() == SessionState::Ready, "context session is not ready");
+        let parent = self.parents.last().ok_or_else(|| anyhow::anyhow!("cannot leave root context"))?;
+        ensure!(self.prompt() == &parent.entered, "restore the entry prompt before leaving context");
+        let plan = ModeTransitionPlan { command: parent.return_command.clone(), expected: parent.prompt.clone() };
+        let profile = parent.driver.prompt_profile();
+        let report = self.session.transition(plan, profile, options).await?;
+        if report.confirmed() {
+            let parent = self.parents.pop().expect("checked nonempty context stack");
+            self.driver = parent.driver;
+            self.preparation = parent.preparation;
+        }
+        Ok(report)
     }
 
     /// Preparation always requires echo verification plus prompt and silence,

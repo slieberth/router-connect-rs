@@ -261,3 +261,52 @@ default offline suite does not require the lab.
 Manual v0.7.0 validation succeeded with both mode transitions Confirmed and
 Session Ready, followed by a five-row pager regression (2 advances, 1 quit,
 complete payload). Rerun the whole live suite before the release.
+
+
+## Interactive jump contexts (0.8.0)
+
+```bash
+unset RC_BDD_ZEBRA_RS RC_BDD_LIVE RC_BDD_JUMP
+cargo test --test mock_transport
+cargo test --test cucumber -- --tags @jump
+```
+
+The Jump fixture uses one real loopback SSH transport with scripted CLI
+context changes. It never runs a nested OS shell, real nested SSH process or
+credential/host-key challenge handler. Six BDD scenarios exercise the actual
+CLI and check exact mock input order, including independent empty probes.
+Rust tests also exercise multiple nested contexts and state restoration,
+precondition failures and cancellation. The existing five live Zebra-RS
+tests remain separate; RC-106 provides the opt-in live nested SSH test below.
+
+### Real jump host (RC-106, opt-in)
+
+The manual round trip on the Ubuntu ARM64 VM succeeded on 2026-12-30:
+outer Linux prompt, confirmed Zebra-RS prompt/depth 2, complete route table,
+verified echo, confirmed Linux return/depth 1 and Ready. The application
+command took 345 ms; that excludes jump and return. The five direct Zebra-RS
+live BDD scenarios also passed (53 steps) with the v0.8.0 engine.
+
+Set up the two authorized keys and nested SSH config in the
+[real jump-host lab guide](../docs/zebra-rs-lab.md#v080-real-jump-host).
+Run RC-106 separately:
+
+```bash
+unset RC_BDD_LIVE RC_BDD_ZEBRA_RS
+export RC_BDD_JUMP_KEY="$HOME/.ssh/bdd_lab_ed25519"
+export RC_BDD_JUMP_FINGERPRINT="$(ssh-keygen -lf \
+    /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')"
+RC_BDD_JUMP=1 cargo test --test cucumber -- --tags @jump_live
+```
+
+The fingerprint here is the **outer Linux host**, not the Zebra-RS container.
+The nested OpenSSH client's dedicated config on the jump host verifies its
+own target key. The test only uses the fixed loopback lab, fixed read-only
+show command, and explicit return. It checks ordered entry and return
+confirmations, depths, drivers, prompt identities, one outer SSH login
+marker, completed framing and clean routing payload. The parent prompt
+defaults to `tester@bngblaster:~$`; set RC_BDD_PROMPT if deliberately using
+another canonical Linux prompt. RC-106 is separate from the five direct
+Zebra-RS tests and the default offline tests. Do not select multiple live
+lab modes at once. The manual evidence is verified; the new automated
+scenario must still be run on the lab VM.

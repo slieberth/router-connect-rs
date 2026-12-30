@@ -438,7 +438,7 @@ fn command_payload_line_count(w: &mut BddWorld, expected: String, count: usize) 
 async fn vendor_fixture(w: &mut BddWorld, name: String) {
     use mock_ssh::MockVendor::*;
     let kind = match name.as_str() {
-        "linux" => Linux, "eos" => Eos, "ios" => Ios, "junos" => Junos,
+        "linux" => Linux, "jump" => Jump, "eos" => Eos, "ios" => Ios, "junos" => Junos,
         "frr" => Frr, "sonic" => Sonic, "zebra-rs" => ZebraRs, "zebra-rejected" => ZebraRsModeRejected,
         "zebra-unstable" => ZebraRsModeUnstable, "zebra-wrong-host" => ZebraRsModeWrongHost, "eos-rejected" => EosRejected,
         "eos-config" => EosConfig, "eos-timeout" => EosTimeout,
@@ -558,13 +558,100 @@ async fn mode_cycle(w: &mut BddWorld) {
     invoke(w, "When I execute a Zebra-RS configuration mode cycle", args).await;
 }
 
+#[when(regex = r#"^I run jump command "(.+)" expecting "(.+)" and return with "(.+)"$"#)]
+async fn jump_cycle(w: &mut BddWorld, jump: String, prompt: String, return_command: String) {
+    assert!(w.mock.is_some(), "embedded fixture required");
+    let mut args = w.ssh_args(w.key.as_ref().unwrap(), w.fingerprint.as_deref().unwrap());
+    args.extend(cli_args(&["--execute", "linux", "--jump-command", &jump,
+        "--jump-vendor", "zebra-rs", "--jump-prompt", &prompt,
+        "--jump-return-command", &return_command, "--command", "show ip route",
+        "--completion", "hybrid", "--timeout", "2", "--prompt-quiet-ms", "150",
+        "--hybrid-quiet-ms", "200"]));
+    w.command = Some("show ip route".into());
+    invoke(w, "When I run a jump context cycle", args).await;
+}
+
+#[then(regex = r#"^mock command sequence equals "([^"]*)"$"#)]
+fn mock_command_sequence(w: &mut BddWorld, sequence: String) {
+    let observed = w.mock.as_ref().expect("Mock required").commands().join("|");
+    w.check("Then mock command sequence matches, including blank probes",
+        observed == sequence, "Unexpected mock input order");
+}
+
+#[given("the local Linux to Zebra-RS SSH jump lab")]
+fn real_jump_lab(w: &mut BddWorld) {
+    let key = env::var_os("RC_BDD_JUMP_KEY").map(PathBuf::from);
+    let fp = env::var("RC_BDD_JUMP_FINGERPRINT").ok();
+    let valid = env::var("RC_BDD_JUMP").ok().as_deref() == Some("1")
+        && key.as_ref().is_some_and(|p| p.is_file())
+        && fp.as_ref().is_some_and(|s| s.starts_with("SHA256:") && s != BAD_FP);
+    w.check("Given the local Linux to Zebra-RS SSH jump lab", valid,
+        "Set RC_BDD_JUMP=1, RC_BDD_JUMP_KEY and verified RC_BDD_JUMP_FINGERPRINT (outer Linux host)");
+    w.key = key;
+    w.fingerprint = fp;
+}
+
+#[when("I execute the real Zebra-RS jump round trip")]
+async fn real_jump_cycle(w: &mut BddWorld) {
+    assert!(w.mock.is_none() && env::var("RC_BDD_JUMP").ok().as_deref() == Some("1"));
+    let mut args = w.ssh_args(w.key.as_ref().unwrap(), w.fingerprint.as_deref().unwrap());
+    // Fixed local lab contract. The nested SSH client's own config verifies
+    // the target's host key and uses its dedicated preauthorized private key.
+    args.extend(cli_args(&["--execute", "linux", "--completion", "hybrid",
+        "--jump-command", "ssh -tt -F ~/.ssh/zebra-jump.conf zebra-hop",
+        "--jump-vendor", "zebra-rs", "--jump-prompt", "zebra-lab>",
+        "--jump-return-command", "exit", "--command", "show ip route",
+        "--timeout", "15", "--columns", "200", "--rows", "80"]));
+    w.command = Some("show ip route".into());
+    invoke(w, "When I execute the real Zebra-RS jump round trip", args).await;
+}
+
+#[then("the real jump and return are confirmed in order")]
+fn real_jump_confirmed(w: &mut BddWorld) {
+    let stdout = w.stdout();
+    let parent = expected_prompt();
+    let enter = format!("Context transition: {parent} -> zebra-lab>\nContext transition outcome: Confirmed\nContext transition completion: PromptAndIdle\nContext session state: Ready\nContext depth: 2\nActive vendor: zebra-rs\nConfirmed context prompt: zebra-lab>");
+    let leave = format!("Context transition: zebra-lab> -> {parent}\nContext transition outcome: Confirmed\nContext transition completion: PromptAndIdle\nContext session state: Ready\nContext depth: 1\nActive vendor: linux\nConfirmed context prompt: {parent}");
+    let ordered = stdout.split_once("--- command payload (")
+        .is_some_and(|(before, after)| before.contains(enter.as_str())
+            && after.contains(leave.as_str())
+            && after.trim_end().ends_with(leave.as_str()));
+    let transitions = stdout.lines().filter(|line| line.starts_with("Context transition: ")).count();
+    let outer_logins = w.stderr().matches(LOGIN_OK).count();
+    w.check("Then enter and return are confirmed in order with restored Linux state",
+        ordered && transitions == 2 && outer_logins == 1,
+        "Expected two ordered context confirmations and one outer SSH authentication");
+}
+
+#[then("the nested routing payload is complete and clean")]
+fn real_jump_payload(w: &mut BddWorld) {
+    let stdout = w.stdout();
+    let parent = expected_prompt();
+    let valid = stdout.split_once("--- command payload (")
+        .and_then(|(_, rest)| rest.split_once('\n'))
+        .and_then(|(_, body)| body.split_once("\nContext transition: "))
+        .is_some_and(|(body, _)| {
+            let lines: Vec<&str> = body.lines().collect();
+            let prefixes = ["Codes: K - kernel", "K  *> 0.0.0.0/0",
+                "C  *> 127.0.0.0/8", "C  *> 172.17.0.0/16"];
+            prefixes.iter().all(|prefix| lines.iter().any(|line| line.starts_with(*prefix)))
+                && !lines.iter().any(|line| matches!(line.trim(), "show ip route" | "zebra-lab>" | ":" | "(END)")
+                    || line.trim() == parent.as_str())
+        });
+    w.check("Then nested routing payload contains the lab routes without echo, prompt or pager markers",
+        valid, "Incomplete or contaminated nested route payload");
+}
+
 #[tokio::main]
 async fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let live = env::var("RC_BDD_LIVE").ok().as_deref() == Some("1");
     let zebra = env::var("RC_BDD_ZEBRA_RS").ok().as_deref() == Some("1");
-    assert!(!(live && zebra), "Select either the Linux or Zebra-RS live lab, not both");
-    let features = root.join(if zebra { "tests/features_zebra_rs" }
+    let jump = env::var("RC_BDD_JUMP").ok().as_deref() == Some("1");
+    assert!((live as u8 + zebra as u8 + jump as u8) <= 1,
+        "Select at most one live lab: Linux, Zebra-RS or jump host");
+    let features = root.join(if jump { "tests/features_jump" }
+        else if zebra { "tests/features_zebra_rs" }
         else if live { "tests/features" } else { "tests/features/offline" });
     let reports = root.join("allure-results");
     fs_ready(&reports);

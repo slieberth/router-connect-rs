@@ -1,4 +1,4 @@
-# Zebra-RS SSH integration lab — v0.6.0–v0.7.0
+# Zebra-RS SSH integration lab — v0.6.0–v0.8.0
 
 This lab provides a real routing CLI in addition to the deterministic embedded
 Rust SSH fixture. The original Zebra-RS and BNG Blaster containers are left
@@ -345,3 +345,181 @@ run the complete live BDD suite before the release checkpoint.
 Interactive password authentication *inside* the router CLI is a separate
 future requirement from SSH authentication. No default credential submission
 or automatic answering of unknown interactive dialogs is provided.
+
+## v0.8.0 real jump host
+
+Validated manually on 2026-12-30. The original russh session connects to
+Ubuntu/OpenSSH on loopback port 22 as the VM user `tester`. The command on
+that shell launches OpenSSH to the Zebra-RS lab mapped to loopback port 2222.
+The nested login is a real separate SSH connection made by OpenSSH; the
+router-connect-rs PTY transport stays open throughout.
+
+```mermaid
+flowchart TD
+    A["router-connect-rs (sli)"] -->|"SSH 127.0.0.1:22"| B["Linux tester / depth 1"]
+    B -->|"ssh -tt -F ~/.ssh/zebra-jump.conf zebra-hop"| C["Zebra-RS tester / 127.0.0.1:2222"]
+    C --> D["zebra-lab> / depth 2"]
+    D -.->|"exit / confirmed parent prompt"| B
+```
+
+The two SSH host keys are independent. Pin the verified VM fingerprint for
+the outer connection. The nested SSH client's strict host-key checking uses
+the verified container public host key obtained from the trusted local Docker
+console. The native vty remains privileged only inside the disposable
+loopback lab as described above; do not expose this service externally.
+
+### Dedicated nested SSH identity
+
+As sli on the VM (the guest Linux user tester and its direct SSH login
+must already exist):
+
+```bash
+sudo -H -u tester sh -c '
+    umask 077
+    mkdir -p "$HOME/.ssh"
+    if [ ! -f "$HOME/.ssh/zebra_jump_ed25519" ]; then
+        ssh-keygen -t ed25519 -N "" \
+            -f "$HOME/.ssh/zebra_jump_ed25519" \
+            -C "router-connect-rs-jump-lab"
+    fi
+'
+```
+
+The passphrase-free private key is deliberately limited to the local disposable
+lab and stays in the VM account's protected directory. Do not copy or forward
+sli's private key. Do not commit any private key. Verify both public keys
+exist before proceeding.
+
+### Persistent authorization of both public keys
+
+The current image installs the read-only mounted file
+`/run/lab_authorized_keys` into `/etc/ssh/lab_authorized_keys` at each
+startup. Appending a key to the latter works temporarily but is lost on
+restart. Create a combined file outside the Rust Git checkout instead;
+do not modify either original public-key file.
+
+```bash
+cd ~/bngblaster-lab/zebra-rs-ssh-lab
+
+(
+    set -eu
+    umask 077
+    tmp=$(mktemp ./lab_authorized_keys.XXXXXX)
+    trap 'rm -f "$tmp"' EXIT
+    cat "$HOME/.ssh/bdd_lab_ed25519.pub" > "$tmp"
+    printf '\n' >> "$tmp"
+    sudo -H -u tester cat /home/tester/.ssh/zebra_jump_ed25519.pub >> "$tmp"
+    ssh-keygen -lf "$tmp"
+    mv "$tmp" lab_authorized_keys
+)
+```
+
+Check that the output includes exactly the two expected fingerprints. Replace
+only the disposable lab container (not the image, original runtime or
+host-key volume). This loses the old container's writable layer; use only
+the clean lab without pending configuration edits or required state. No
+image rebuild is required. Preserve the named volume so the trusted
+container host key is unchanged.
+
+```bash
+cd ~/bngblaster-lab/zebra-rs-ssh-lab
+sudo docker stop zebra-ssh-lab
+sudo docker rm zebra-ssh-lab
+
+sudo docker run -d \
+    --name zebra-ssh-lab \
+    --hostname zebra-lab \
+    --init \
+    --cap-add NET_ADMIN \
+    --cap-add NET_BROADCAST \
+    -p 127.0.0.1:2222:22 \
+    --mount "type=bind,source=$PWD/lab_authorized_keys,target=/run/lab_authorized_keys,readonly" \
+    --mount type=volume,source=zebra-ssh-hostkeys,target=/etc/ssh/hostkeys \
+    zebra-rs-ssh-lab:26.12.4
+
+sudo docker logs --tail 50 zebra-ssh-lab
+sudo docker exec zebra-ssh-lab ssh-keygen -lf /etc/ssh/lab_authorized_keys
+```
+
+The image must already contain the v0.7.0 sudo/ForceCommand update.
+Never remove the named host-key volume as part of this procedure. The two
+keys are equally authorized for the existing disposable tester account.
+If rebuilding the image later, use the same combined-file mount.
+
+### Verified nested SSH configuration
+
+For first setup, read the container's public host key via the trusted Docker
+console; verify the fingerprint against the verified lab host key before
+writing the dedicated known-hosts file. A subsequent unexpected key change
+must be investigated, not automatically accepted.
+
+```bash
+sudo docker exec zebra-ssh-lab \
+    ssh-keygen -lf /etc/ssh/hostkeys/ssh_host_ed25519_key.pub
+
+ZEBRA_HOSTKEY=$(sudo docker exec zebra-ssh-lab \
+    cat /etc/ssh/hostkeys/ssh_host_ed25519_key.pub) &&
+printf '[127.0.0.1]:2222 %s\n' "$ZEBRA_HOSTKEY" |
+sudo -H -u tester sh -c '
+    umask 077
+    cat > "$HOME/.ssh/known_hosts_zebra"
+'
+
+sudo -H -u tester sh -c \
+    'umask 077; cat > "$HOME/.ssh/zebra-jump.conf"' <<'SSH_CONFIG'
+Host zebra-hop
+    HostName 127.0.0.1
+    Port 2222
+    User tester
+    IdentityFile ~/.ssh/zebra_jump_ed25519
+    IdentitiesOnly yes
+    BatchMode yes
+    StrictHostKeyChecking yes
+    UserKnownHostsFile ~/.ssh/known_hosts_zebra
+    GlobalKnownHostsFile /dev/null
+    HostKeyAlgorithms ssh-ed25519
+SSH_CONFIG
+```
+
+The explicit config and host-key database belong to the VM tester account.
+After using the same persistent host-key volume, reuse those files unchanged.
+
+### Execute and validate
+
+As sli, from the Rust checkout:
+
+```bash
+cd ~/router-connect-rs
+FINGERPRINT=$(ssh-keygen -lf \
+    /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
+
+./target/debug/router-connect \
+    --host 127.0.0.1 --username tester \
+    --fingerprint "$FINGERPRINT" --key "$HOME/.ssh/bdd_lab_ed25519" \
+    --execute linux --completion hybrid \
+    --jump-command 'ssh -tt -F ~/.ssh/zebra-jump.conf zebra-hop' \
+    --jump-vendor zebra-rs --jump-prompt 'zebra-lab>' \
+    --jump-return-command exit --command 'show ip route' --timeout 15
+```
+
+Observed: prompt `tester@bngblaster:~$`; entry Confirmed/PromptAndIdle/Ready;
+depth 2, zebra-rs; application command PromptAndIdle, echo Verified, final
+prompt matched, Ready, 345 ms (523 captured raw bytes); complete routing
+table without echoed command or final prompt; return Confirmed/PromptAndIdle,
+Ready, depth 1, linux, exact original prompt. This timing is for the command
+only. Five direct Zebra-RS live BDD scenarios also passed (53 steps).
+These results were collected with the temporary second key already authorized.
+Run both suites again after replacing the container with the persistent
+two-key mount. RC-106 automates the manual round trip:
+
+```bash
+unset RC_BDD_LIVE RC_BDD_ZEBRA_RS
+export RC_BDD_JUMP_KEY="$HOME/.ssh/bdd_lab_ed25519"
+export RC_BDD_JUMP_FINGERPRINT="$(ssh-keygen -lf \
+    /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')"
+RC_BDD_JUMP=1 cargo test --test cucumber -- --tags @jump_live
+```
+
+The five existing direct scenarios remain in the Zebra-RS live suite. The
+new RC-106 execution and persistent container recreation remain to be
+verified on the VM before tagging the release.

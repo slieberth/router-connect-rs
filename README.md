@@ -1,4 +1,4 @@
-# router-connect-rs — v0.7.0
+# router-connect-rs — v0.8.0
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -25,6 +25,7 @@ describes stream framing, not device CLI success or a remote exit status.
 | 0.6.1 | Native Zebra-RS profile, CLI error recognition and opt-in live BDD |
 | 0.6.2 | Opt-in bounded pager continuation for Zebra-RS vt100 |
 | 0.7.0 | Explicit CLI mode transitions and confirmed prompt renegotiation |
+| 0.8.0 | Interactive jump-host context stack and verified real Zebra-RS redispatch |
 
 The default regression suite requires no external router. Manual interoperability
 has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
@@ -63,7 +64,7 @@ Replace the example fingerprint below with the verified value. If the server
 negotiates a different key, verify and supply that key's fingerprint as well
 using another --fingerprint. Never trust a scan of an unverified network
 connection alone. Host certificates, SSH agent, password+MFA and keyboard-interactive
-authentication are not supported in v0.7.0.
+authentication are not supported in v0.8.0.
 
 ## Test 1 — Linux
 
@@ -116,10 +117,10 @@ Validation for this change (on the lab VM):
 
 | Planned version | Scope |
 | --- | --- |
-| 0.8.0 | Jump-host support and verified session context transitions |
 | 0.9.0 | Concurrent device sessions |
 
-These are planned milestones, not implemented features. ProxyJump, SSH agent
+These are planned milestones, not implemented features. Nested interactive
+authentication, ProxyJump, SSH agent
 authentication, structured responses and YAML integration remain candidates for
 subsequent work.
 
@@ -657,3 +658,126 @@ transition correctly failed closed. With the documented, isolated
 the five-row pager regression completed with two advances and one quit.
 The interactive password dialog itself is not automated; it is a separate
 requirement for future context and authentication management.
+
+
+## Jump Host & Session Context Management (0.8.0)
+
+This milestone adds **interactive PTY context switching** to VendorSession.
+It is not a second connection created by russh and not OpenSSH ProxyJump
+(direct-tcpip). A trusted caller explicitly selects the command, full target
+prompt, target driver and return command. The target prompt is framing evidence
+only, never proof of SSH authentication or device identity.
+
+```mermaid
+flowchart TD
+    A["Outer SSH / Linux context (depth 1)"] -->|"trusted jump command"| B["Target echo + exact prompt + quiet"]
+    B --> C["Independent blank probe"]
+    C -->|"same target confirmed"| D["Push parent; activate target driver (depth 2)"]
+    D --> E["Execute target commands"]
+    E -->|"explicit return command"| F["Exact parent prompt + quiet + independent probe"]
+    F -->|"confirmed"| G["Pop context; restore Linux driver (depth 1)"]
+    B -->|"failure"| H["NeedsResync / Closed"]
+    C -->|"failure"| H
+    F -->|"failure"| H
+```
+
+- A root-inclusive stack depth limit of 8 prevents unbounded nesting. The
+  library supports multiple levels; the diagnostic CLI supports one round trip.
+- Every enter and return uses the existing Hybrid / required-echo transition
+  engine with one absolute deadline including the independent confirmation.
+- Distinct full prompt texts are required throughout the stack. Do not use
+  ambiguous prompts (e.g. two devices both named router).
+- Push/pop only after confirmation; failed validation before I/O does not
+  invalidate a ready session. Failed or cancelled I/O leaves the last confirmed
+  logical stack intact but unusable until reconnection.
+- Driver and its preparation state are saved and restored on return. A new
+  context starts NotRequested. Returning assumes the suspended parent shell's
+  settings were not changed elsewhere; no settings read-back is implied.
+- Leave configuration mode before leaving a target entered in operational
+  mode. Never send a return command at root or in NeedsResync / Closed.
+- No passwords, host-key confirmations, MFA codes or other interactive
+  answers are generated. Never embed credentials in commands. For nested SSH,
+  use preauthorized key authentication, BatchMode=yes and
+  StrictHostKeyChecking=yes with independently verified host keys on the jump
+  host. Do not disable host verification. This library does not inspect or
+  enforce caller-provided shell commands or verify nested SSH host keys itself.
+- Target preparation/pager/mode options refer to the target driver in CLI
+  jump mode. With --enter-config, --exit-config is required before return.
+  CLI output includes a snapshot of the application command and separate
+  context transition state/depth, including the final return.
+
+### API
+
+```rust
+use router_connect_rs::{VendorSession, JumpPlan, CommandOptions,
+    DiscoveryOptions, SessionState,
+    vendors::{linux::LinuxDriver, zebra_rs::ZebraRsDriver}};
+
+// cli: authenticated outer CliTransport.
+// command: trusted noninteractive nested CLI command, with independently
+// verified host keys and preauthorized login if using nested SSH.
+let mut session = VendorSession::discover(
+    &mut cli, &LinuxDriver, DiscoveryOptions::default()).await?;
+let options = CommandOptions::default();
+let plan = JumpPlan::new(command, &ZebraRsDriver, "zebra-lab>", "exit")?;
+let enter = session.enter_context(plan, options).await?;
+anyhow::ensure!(enter.confirmed(), "jump failed");
+let result = session.execute("show ip route", options).await?;
+anyhow::ensure!(result.completed() && session.state() == SessionState::Ready,
+    "target command not safely framed");
+let leave = session.leave_context(options).await?;
+anyhow::ensure!(leave.confirmed(), "return failed");
+assert_eq!(session.context_depth(), 1);
+```
+
+### CLI (schematic; configure the jump host first)
+
+```bash
+router-connect --host JUMP_HOST --username tester \
+    --fingerprint "$JUMP_FINGERPRINT" --key "$OUTER_KEY" \
+    --execute linux --completion hybrid \
+    --jump-command 'ssh -tt -o BatchMode=yes -o StrictHostKeyChecking=yes tester@TARGET' \
+    --jump-vendor zebra-rs --jump-prompt 'zebra-lab>' \
+    --jump-return-command exit --command 'show ip route'
+```
+
+The example requires trusted nested host-key configuration and a dedicated
+authorized key on the jump host. The outer key is not forwarded or copied
+by router-connect-rs. Use an independently verified target key, and ensure the
+outer shell displays a distinct prompt and echoes the jump command. The
+embedded fixture scripts the nested interaction; only the outer transport is
+real SSH. The real nested SSH round trip was manually validated on the lab VM;
+see the [reproducible jump-host lab](docs/zebra-rs-lab.md#v080-real-jump-host).
+
+### Regression
+
+```bash
+cargo check --all-targets
+cargo test --test mock_transport
+cargo test --test cucumber -- --tags @jump
+cargo test
+```
+
+Six new offline BDD scenarios (RC-100–105) cover round trip, unanswered
+password/host-key challenges, wrong target, wrong return and unstable target
+during confirmation. Rust tests cover multi-level LIFO restoration, context
+preparation isolation, root and ambiguous-prompt refusal, mode safety,
+failed return, cancellation and plan validation. The v0.8.0 offline suite
+and five direct live Zebra-RS scenarios passed on the Ubuntu ARM64 VM
+(5 live scenarios, 53 steps).
+
+Manual real jump-host validation on 2026-12-30:
+
+| Phase | Confirmed prompt | Context depth | Active driver | Result |
+| --- | --- | --- | --- | --- |
+| Outer SSH | `tester@bngblaster:~$` | 1 | Linux | Discovered |
+| Nested SSH | `zebra-lab>` | 2 | Zebra-RS | Confirmed / Ready |
+| `show ip route` | `zebra-lab>` | 2 | Zebra-RS | PromptAndIdle / Echo Verified / Ready; 345 ms |
+| Return | `tester@bngblaster:~$` | 1 | Linux | Confirmed / Ready |
+
+The complete routing table was returned without command echo or prompt.
+345 ms is the application command duration, not total round-trip duration.
+The new opt-in automated scenario RC-106 lives in `tests/features_jump` and
+must be run before tagging this release. See [test commands](tests/README.md#real-jump-host-rc-106-opt-in).
+The nested SSH host key was verified with the dedicated OpenSSH config;
+router-connect-rs pins the outer SSH host fingerprint independently.

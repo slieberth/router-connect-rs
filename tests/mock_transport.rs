@@ -762,3 +762,99 @@ async fn ordinary_execute_does_not_adopt_changed_prompt() {
     cli.disconnect(Duration::from_secs(5)).await.unwrap();
     server.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn nested_context_stack_restores_vendor_prompt_and_preparation_lifo() {
+    use router_connect_rs::{VendorSession, CompletionMode, JumpPlan, PreparationOptions,
+        PreparationState, SessionState, CliMode, vendors::{linux::LinuxDriver, zebra_rs::ZebraRsDriver, eos::EosDriver}};
+    let (server, mut cli) = vendor_transport(mock_ssh::MockVendor::Jump).await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &LinuxDriver, discovery_options()).await.unwrap();
+        let opts = command_options(CompletionMode::Hybrid);
+        assert!(session.prepare(PreparationOptions::default(), opts).await.unwrap().accepted());
+        assert_eq!(session.context_depth(), 1);
+        assert!(session.leave_context(opts).await.is_err());
+        assert!(session.enter_context(JumpPlan::new("jump ambiguous", &LinuxDriver, mock_ssh::PROMPT, "exit").unwrap(), opts).await.is_err());
+        assert_eq!(server.commands().join("|"), "");
+        assert!(session.enter_context(JumpPlan::new("jump zebra", &ZebraRsDriver, "zebra-lab>", "exit").unwrap(), opts).await.unwrap().confirmed());
+        assert_eq!(session.context_depth(), 2);
+        assert_eq!(session.preparation_state(), PreparationState::NotRequested);
+        assert_eq!(session.vendor(), "zebra-rs");
+        assert!(session.prepare(PreparationOptions { disable_paging: false, terminal_width: None }, opts).await.unwrap().accepted());
+        assert!(session.transition_mode(CliMode::Configuration, opts).await.unwrap().confirmed());
+        assert!(session.leave_context(opts).await.is_err());
+        assert!(session.transition_mode(CliMode::Operational, opts).await.unwrap().confirmed());
+        assert!(session.enter_context(JumpPlan::new("jump ambiguous", &LinuxDriver, mock_ssh::PROMPT, "exit").unwrap(), opts).await.is_err());
+        assert!(session.enter_context(JumpPlan::new("jump leaf", &EosDriver, "leaf01#", "exit").unwrap(), opts).await.unwrap().confirmed());
+        assert_eq!(session.context_depth(), 3);
+        assert_eq!(session.vendor(), "eos");
+        assert_eq!(session.preparation_state(), PreparationState::NotRequested);
+        assert!(session.execute("show version", opts).await.unwrap().completed());
+        assert!(session.leave_context(opts).await.unwrap().confirmed());
+        assert_eq!(session.context_depth(), 2);
+        assert_eq!(session.vendor(), "zebra-rs");
+        assert_eq!(session.prompt().text(), "zebra-lab>");
+        assert_eq!(session.preparation_state(), PreparationState::Prepared);
+        assert!(session.execute("show ip route", opts).await.unwrap().output().contains("0.0.0.0/0"));
+        assert!(session.leave_context(opts).await.unwrap().confirmed());
+        assert_eq!(session.context_depth(), 1);
+        assert_eq!(session.vendor(), "linux");
+        assert_eq!(session.prompt().text(), mock_ssh::PROMPT);
+        assert_eq!(session.preparation_state(), PreparationState::Prepared);
+        assert_eq!(session.state(), SessionState::Ready);
+        assert_eq!(session.execute("whoami", opts).await.unwrap().output(), "tester\n");
+        assert_eq!(server.commands().join("|"), "|jump zebra||configure||exit||jump leaf||show version|exit||show ip route|exit||whoami");
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_return_keeps_last_confirmed_stack_and_blocks_further_writes() {
+    use router_connect_rs::{VendorSession, CompletionMode, CommandOptions, JumpPlan, SessionState,
+        vendors::{linux::LinuxDriver, zebra_rs::ZebraRsDriver}};
+    let (server, mut cli) = vendor_transport(mock_ssh::MockVendor::Jump).await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &LinuxDriver, discovery_options()).await.unwrap();
+        let opts = CommandOptions { timeout: Duration::from_secs(2), ..command_options(CompletionMode::Hybrid) };
+        assert!(session.enter_context(JumpPlan::new("jump zebra", &ZebraRsDriver, "zebra-lab>", "wrong return").unwrap(), opts).await.unwrap().confirmed());
+        assert!(!session.leave_context(opts).await.unwrap().confirmed());
+        assert_eq!(session.context_depth(), 2);
+        assert_eq!(session.vendor(), "zebra-rs");
+        assert_eq!(session.state(), SessionState::NeedsResync);
+        assert!(session.leave_context(opts).await.is_err());
+        assert!(session.execute("show ip route", opts).await.is_err());
+        assert_eq!(server.commands().join("|"), "|jump zebra||wrong return");
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_jump_keeps_session_unusable_and_does_not_push_context() {
+    use router_connect_rs::{VendorSession, CompletionMode, JumpPlan, SessionState,
+        vendors::{linux::LinuxDriver, zebra_rs::ZebraRsDriver}};
+    let (server, mut cli) = vendor_transport(mock_ssh::MockVendor::Jump).await;
+    {
+        let mut session = VendorSession::discover(&mut cli, &LinuxDriver, discovery_options()).await.unwrap();
+        let opts = command_options(CompletionMode::Hybrid);
+        let plan = JumpPlan::new("jump password", &ZebraRsDriver, "zebra-lab>", "exit").unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(500), session.enter_context(plan, opts)).await.is_err());
+        assert_eq!(session.context_depth(), 1);
+        assert_eq!(session.state(), SessionState::NeedsResync);
+        assert!(session.execute("whoami", opts).await.is_err());
+        assert!(session.leave_context(opts).await.is_err());
+        assert_eq!(server.commands().join("|"), "|jump password");
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[test]
+fn jump_plan_rejects_invalid_prompt_and_non_single_line_commands() {
+    use router_connect_rs::{JumpPlan, vendors::zebra_rs::ZebraRsDriver};
+    assert!(JumpPlan::new("jump zebra", &ZebraRsDriver, "zebra-lab>", "exit").is_ok());
+    assert!(JumpPlan::new("jump zebra", &ZebraRsDriver, "tester@mock:~$", "exit").is_err());
+    assert!(JumpPlan::new("jump zebra\nexit", &ZebraRsDriver, "zebra-lab>", "exit").is_err());
+    assert!(JumpPlan::new("jump zebra", &ZebraRsDriver, "zebra-lab>", "").is_err());
+}

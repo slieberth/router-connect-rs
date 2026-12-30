@@ -21,6 +21,13 @@ pub(super) fn response(command: &str, prompt: &str) -> Vec<Chunk> {
             chunk(25, prompt.as_bytes()[..prompt.len()/2].to_vec()),
             chunk(25, format!("{} ", &prompt[prompt.len()/2..]).into_bytes()),
         ],
+        "jump zebra" | "jump leaf" | "jump wrong" | "jump ambiguous" | "wrong return" => vec![
+            chunk(0, format!("{command}\r\nMock context changed\r\n").into_bytes()),
+            chunk(25, prompt.as_bytes()[..prompt.len()-1].to_vec()),
+            chunk(25, prompt.as_bytes()[prompt.len()-1..].to_vec()),
+        ],
+        "jump password" => vec![chunk(0, b"jump password\r\nPassword: ".to_vec())],
+        "jump hostkey" => vec![chunk(0, b"jump hostkey\r\nAre you sure you want to continue connecting (yes/no/[fingerprint])? ".to_vec())],
         "jump mock-router" => vec![
             chunk(0, b"jump mock-router\r\nMock context changed\r\ntransient#".to_vec()),
             chunk(50, format!("\r\n{prompt} ").into_bytes()),
