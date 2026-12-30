@@ -1,6 +1,6 @@
 [package]
 name = "router-connect-rs"
-version = "0.1.2"
+version = "0.5.0"
 edition = "2024"
 description = "Async network device CLI transport prototype"
 

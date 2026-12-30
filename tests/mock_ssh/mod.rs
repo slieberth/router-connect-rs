@@ -51,6 +51,7 @@ impl MockServer {
             shell: false,
             input: Vec::new(),
             response: None,
+            prompt: PROMPT,
         };
 
         // One independent connection per scenario. Binding precedes returning
@@ -115,6 +116,7 @@ struct MockHandler {
     shell: bool,
     input: Vec<u8>,
     response: Option<JoinHandle<()>>,
+    prompt: &'static str,
 }
 
 impl Drop for MockHandler {
@@ -170,10 +172,17 @@ impl server::Handler for MockHandler {
         let command = String::from_utf8_lossy(&self.input[..end]).into_owned();
         self.input.drain(..=end);
         while self.input.first().is_some_and(|b| *b == b'\r' || *b == b'\n') { self.input.remove(0); }
-        if command.is_empty() { return Ok(()); }
         // Phase 1 fixture supports one in-flight command. Never reorder writes.
         if self.response.as_ref().is_some_and(|task| !task.is_finished()) { return Err(russh::Error::Disconnect); }
-        let chunks = scenario::response(&command);
+        // Scripted interactive context changes; no nested real SSH process.
+        self.prompt = match command.as_str() {
+            "jump mock-router" => "edge01#",
+            "jump unstable" => "unstable#",
+            "exit" => PROMPT,
+            "" if self.prompt == "unstable#" => "different#",
+            _ => self.prompt,
+        };
+        let chunks = scenario::response(&command, self.prompt);
         let handle = session.handle();
         // Crucial: delay OUTSIDE the handler, so russh can flush earlier chunks
         // and process a disconnect while the next response is delayed.

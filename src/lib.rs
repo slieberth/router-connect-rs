@@ -1,2 +1,10 @@
 pub mod transport;
 pub use transport::{AuthMethod, CliTransport, ConnectConfig, ReadEvent};
+
+pub mod engine;
+pub use engine::terminal::{TerminalError, TerminalLimits, TerminalParser, TerminalStats};
+pub mod vendors;
+pub use engine::prompt::{DiscoveryOptions, DiscoveryResult, ProbeNewline, Prompt, PromptKind,
+    PromptTracker, prompt_candidate};
+pub use engine::echo::{EchoCapture, EchoLayout, EchoPolicy, EchoStatus, EchoWaitEnd};
+pub use engine::command::{CommandOptions, CommandResult, CommandSession, CompletionMode, CompletionReason, SessionState};

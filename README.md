@@ -1,9 +1,10 @@
-# router-connect-rs — Phase 1 (0.1.2)
+# router-connect-rs — Phase 1 (0.5.0)
 
-Standalone Rust library plus CLI diagnostics for an authenticated interactive
+Standalone Rust library and asynchronous command engine for an authenticated interactive
 SSH PTY session. The transport preserves data and extended-data bytes; the
-CLI uses a bounded idle-based capture only to inspect the stream. It does NOT
-detect, strip or verify prompts/echoes. No vendor assumptions are embedded.
+CLI defaults to bounded idle-based raw capture. Opt-in prompt discovery,
+echo diagnostics and the command completion engine are available separately.
+Completion describes stream framing, not the remote command exit status.
 
 ## Build on the Linux lab VM
 
@@ -104,3 +105,263 @@ Validation for this change (on the lab VM):
 
 See [tests/README.md](tests/README.md) for the Cucumber suite, opt-in SSH lab
 scenarios and Allure reports. Offline tests run with `cargo test --test cucumber`.
+
+## Incremental Terminal Parser (0.2.0)
+
+The independent, synchronous parser consumes asynchronous SSH data chunks
+without depending on an SSH implementation or vendor driver.
+
+```rust
+use router_connect_rs::TerminalParser;
+
+let mut parser = TerminalParser::new();
+parser.push(b"whoami\r\n\x1b[?2004")?;
+parser.push(b"ltester\r\n\x1b[?2004htester@mock:~$ ")?;
+assert_eq!(parser.text(), "whoami\ntester\ntester@mock:~$ ");
+// Inspect the active line without copying completed command output:
+assert_eq!(parser.current_line(), "tester@mock:~$ ");
+// Only finalize when the captured stream is complete:
+parser.finish()?;
+// In a fallible caller returning TerminalError.
+```
+
+- Raw bytes are preserved independently of the normalized text.
+- UTF-8 and ANSI control sequences may span arbitrary read chunks.
+- CR, LF, BS, tabs, common horizontal cursor and erase-line commands are handled.
+- SGR, bracketed paste mode markers and OSC content are removed from the view.
+- Invalid UTF-8 is replaced, and incomplete/unsupported controls are counted.
+- Configurable limits bound raw bytes, line columns and normalized text.
+- This is a line-oriented parser, not a VT screen emulator. Unicode scalar
+  columns are not grapheme or display widths; multi-row cursor updates are unsupported.
+- Normalized data may still contain untrusted printable Unicode; it is not a
+  security sanitizer. The raw diagnostic CLI is unchanged. Prompt detection,
+  echo removal and completion policy are separate upcoming layers.
+
+## Prompt Discovery & Detection (0.3.0)
+
+The terminal parser is independent from prompt grammar. Choose the profile
+explicitly; prompt syntax does not identify or authenticate an operating system.
+
+- `vendors/linux.rs`: conventional Bash-style `user@host:path$` or `#`.
+- `vendors/network_cli.rs`: EOS/FRR/IOS-like `hostname>`, `hostname#`,
+  `hostname(config)#`, `hostname(config-if)#` (shared grammar, not full drivers).
+- `vendors/junos.rs`: single-line Junos CLI `user@host>` or `user@host#`.
+- Implement `PromptProfile` for alternative prompt syntax.
+
+```rust
+use router_connect_rs::{PromptTracker, DiscoveryOptions, vendors::linux::LinuxPrompt};
+
+// cli is an authenticated CliTransport with unread shell startup output.
+let mut tracker = PromptTracker::new();
+let result = tracker.discover(&mut cli, &LinuxPrompt, DiscoveryOptions::default()).await?;
+assert!(tracker.detect(&result.confirmation));
+```
+
+Discovery waits for a vendor-specific candidate on the active normalized line,
+then requires a quiet period. The engine sends one configurable blank LF or CR
+probe, collects a fresh stream and confirms exactly the same prompt. Both
+captures are available in the successful result. Defaults: 300 ms quiet period
+and a 10 s absolute deadline shared by both captures and the probe write.
+The known identity is cleared before each attempt and stays invalid on failure.
+
+Detection compares the entire active line with the learned prompt (ignoring
+only trailing ASCII spaces/tabs). It does not match historical output lines,
+foreign hostnames, different modes or incomplete terminal sequences.
+The caller supplies a fresh parser for the current capture epoch.
+A match is evidence, not proof of completion: output can reproduce an exact
+prompt. A later Command Engine will combine echo, prompt and timing policies.
+
+For a deliberately entered new CLI context: invalidate the tracker **before**
+sending the transition, then call discover with the new profile and still-unread
+transition output. Repeat after returning from the new context.
+Only probe an authenticated CLI known to be idle and safe to receive a blank line;
+never automatically probe a credential prompt, configuration dialogue or running
+command. This release does not launch a jump SSH process, handle nested login,
+manage a session stack or automatically change vendor profiles. It rejects
+unexpected SSH extended-data events instead of mixing them into the PTY stream.
+The CLI defaults to raw diagnostic mode. An independent opt-in discovery
+command is available (incompatible with `--command`):
+```bash
+cargo run --bin router-connect -- \
+  --host 127.0.0.1 --username tester --fingerprint "$FINGERPRINT" \
+  --key "$HOME/.ssh/YOUR_EXISTING_KEY" --discover-prompt linux
+```
+Other profiles: `network-cli` and `junos`. Use `--prompt-quiet-ms` to adjust
+the quiet interval or `--prompt-probe-cr` for CR instead of LF.
+
+## Echo Verification & Removal (0.4.0)
+
+Create one `EchoCapture` per command **after** confirming and consuming the
+idle prompt and **before** sending exactly one command. It owns a fresh
+incremental terminal parser. The first complete normalized LF-terminated line
+is compared with the literal command. No substring search, whitespace trimming,
+blank-line skipping or searching later output. The entire deciding SSH chunk
+is retained, including any coalesced payload and prompt.
+
+| Policy | On verified echo | On mismatch / missing line / timeout |
+| --- | --- | --- |
+| Required | Remove the first echo line | Gate rejected, all received text retained |
+| Optional | Remove the first echo line | Gate accepted, all received text retained |
+| Disabled | Never inspect or remove echo | Gate accepted immediately |
+
+The default `EchoLayout::Bare` expects the command alone, because the prompt
+has already been read. Explicitly configure
+`EchoLayout::BareOrPromptPrefix(rendered_prompt)` to additionally accept the
+exact previously confirmed rendered prompt (including its trailing spaces)
+followed by the command. No implicit vendor-specific guess is made.
+
+```rust
+use router_connect_rs::{EchoCapture, EchoLayout, EchoPolicy, EchoStatus};
+
+let mut capture = EchoCapture::new("show version", EchoPolicy::Required, EchoLayout::Bare)?;
+capture.push(b"show ver")?;
+assert_eq!(capture.status(), EchoStatus::Pending);
+capture.push(b"sion\r\nMock OS 1.0\r\nedge01# ")?;
+assert_eq!(capture.status(), EchoStatus::Verified);
+assert_eq!(capture.output(), "Mock OS 1.0\nedge01# ");
+assert_eq!(capture.raw(), b"show version\r\nMock OS 1.0\r\nedge01# ");
+// Continue pushing the command stream into the same capture until the
+// caller's completion policy ends the capture. Never finalize per chunk.
+capture.finish()?;
+```
+
+For asynchronous use, send the command once using CliTransport and then call
+`capture.wait_for_echo(&mut cli, echo_timeout).await`. Its absolute timeout
+does not reset on partial echo data. A timeout freezes the echo decision;
+later data can still be collected without stripping a late matching line.
+No automatic retransmission, blank probe or second command occurs in this
+phase. An extended-data event is rejected rather than merged into the PTY.
+
+The normalized output view removes only the verified first line plus its LF;
+the original raw and normalized streams are unchanged. The final prompt stays
+in the output. The line-oriented parser is not a full terminal emulator:
+multi-line commands, physical hard-wrap reconstruction, literal tabs/control
+characters and ambiguous first-line identity are outside this contract.
+A non-echoing device can print the exact command as its first output line;
+no stream-only algorithm can disambiguate that case. Use Disabled when the
+device is known not to echo. Optional permits missing echo but is not a
+guarantee against that ambiguity.
+
+### Opt-in CLI echo diagnostic
+
+```bash
+cargo run --bin router-connect -- \
+  --host 127.0.0.1 --username tester --fingerprint "$FINGERPRINT" \
+  --key "$HOME/.ssh/YOUR_EXISTING_KEY" --verify-echo linux --command 'whoami'
+```
+
+Flags: `--verify-echo linux|network-cli|junos`, `--echo-policy required|optional|disabled`,
+`--echo-timeout-ms 3000`, `--echo-with-prompt` (explicit rendered prefix).
+The CLI uses the confirmed prompt discovery phase before the command, and
+displays the normalized echo-filtered capture. Required rejection returns a
+nonzero status, preserves already captured output, and disconnects without
+resending anything. Command tail collection is still the idle-based diagnostic
+(default 2000 ms) with a separate absolute command deadline; successful echo
+verification does not validate the final prompt or command completion.
+Use only against an already authenticated idle CLI where a blank probe
+and the intended command are safe. The original CLI options are unchanged.
+
+## Command Completion Engine (0.5.0)
+
+`CommandSession` exclusively borrows one authenticated SSH PTY and discovers
+its idle prompt before executing commands. Use it only with an authenticated
+idle CLI safe for a blank-line probe. Each execution uses a fresh
+`EchoCapture` and one asynchronous read loop, retaining the entire accepted
+byte stream across the echo and completion phases. No command resend or
+automatic probe occurs during command execution.
+
+### Completion modes
+
+| Mode | Completion condition (after echo policy is resolved) |
+| --- | --- |
+| Prompt | Immediate exact known prompt on active normalized line |
+| Timing | At least one data event followed by a configurable quiet interval |
+| Hybrid (default) | Exact known prompt AND a configurable quiet interval |
+
+The timer is reset on every nonempty SSH data event, including control bytes.
+Silence alone can end capture in the middle of a long command: this is
+intentional Timing mode behavior. Hybrid is an AND operation, not a fallback
+to Timing. The known prompt may also occur as command output; even a hybrid
+match is a heuristic if that output remains quiet long enough.
+No mode proves command execution success or infers shell exit status.
+
+### Independent timing parameters
+
+- Absolute command budget (default 30 s): starts before the write, never resets.
+- Absolute echo budget (default 3 s): starts after the write, capped by the
+  command deadline; partial echo does not reset it. Required echo rejection
+  fails closed. Optional echo expiration preserves all later data.
+- Timing silence interval (default 2 s): starts only after actual data, and
+  resets on each data event. No bytes means no idle completion.
+- Hybrid prompt quiet interval (default 300 ms): resets on each data event.
+- Prompt discovery has its own budget and quiet interval, before the command.
+
+### Rust API
+
+```rust
+use router_connect_rs::{CommandSession, CommandOptions, DiscoveryOptions,
+    CompletionMode, SessionState, vendors::linux::LinuxPrompt};
+
+let mut session = CommandSession::discover(
+    &mut cli, &LinuxPrompt, DiscoveryOptions::default(),
+).await?;
+let result = session.execute("whoami", CommandOptions {
+    mode: CompletionMode::Hybrid,
+    ..Default::default()
+}).await?;
+assert!(result.completed());
+println!("{}", result.output());
+// Reuse this same SSH session without a fresh authentication or prompt probe.
+if session.state() == SessionState::Ready {
+    let second = session.execute("uname -a", CommandOptions::default()).await?;
+    println!("{}", second.output());
+}
+```
+
+`CommandResult` contains completion reason, echo status, elapsed duration,
+prompt-match evidence, session state, error detail, accepted raw bytes,
+normalized text (including echo and prompt), echo-filtered text, and derived
+payload. Payload strips only the final active matched prompt when framing
+completed, preserving its preceding newline and all historical prompt-like
+output. Incomplete/failed framing preserves the echo-filtered partial capture.
+The typed reasons are PromptMatched, Idle, PromptAndIdle, DeadlineExceeded,
+EchoRejected, ChannelClosed, TransportError and CaptureError. Invalid options,
+invalid command text and a non-ready session fail before sending any command.
+Transport failures and capture limits return the available partial result.
+
+Session states:
+
+- Ready: initial discovery confirmed, or completion found both known prompt and
+  a quiet interval (Hybrid or Timing with matching final prompt).
+- NeedsResync: command started, cancelled, failed, ended on timing without
+  known prompt, or ended on immediate prompt match without a quiet interval.
+  Subsequent execution is rejected; no implicit recovery or resend.
+- Closed: SSH channel closed during command.
+
+Prompt mode deliberately does not authorize a second command because a
+fragmented prompt may still have a delayed suffix, e.g. trailing whitespace.
+Use Hybrid for normal multi-command reuse. Reconnect or explicitly establish
+a known-safe CLI context after failure; rediscovery must never send a blank
+probe to an active command or password dialogue. Nested jump login, privilege
+mode changes, pager interaction, remote exit status and vendor preparation
+commands remain future work.
+
+### Opt-in CLI
+
+```bash
+cargo run --bin router-connect -- \
+  --host 127.0.0.1 --username tester --fingerprint "$FINGERPRINT" \
+  --key "$HOME/.ssh/YOUR_EXISTING_KEY" --execute linux --completion hybrid \
+  --command 'whoami'
+```
+
+`--execute linux|network-cli|junos` selects a prompt profile.
+`--completion prompt|timing|hybrid` defaults to hybrid.
+`--timeout` is the overall command budget in seconds (also separately used
+for SSH connection and discovery); `--idle-ms` controls Timing;
+`--hybrid-quiet-ms` controls Hybrid; `--echo-timeout-ms`, `--echo-policy`
+and `--echo-with-prompt` preserve the existing echo settings.
+`--command-cr` uses CR for discovery and command termination.
+The new mode is exclusive with the old diagnostics. Exit status indicates
+the local framing result, not the remote command's exit code. The CLI
+reports the reason and partial payload even on command framing errors.

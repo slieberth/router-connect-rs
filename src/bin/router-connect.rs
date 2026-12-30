@@ -1,11 +1,54 @@
 use anyhow::{Result, bail, ensure};
-use clap::Parser;
-use router_connect_rs::{AuthMethod, CliTransport, ConnectConfig, ReadEvent};
+use clap::{Parser, ValueEnum};
+use router_connect_rs::{AuthMethod, CliTransport, ConnectConfig, ReadEvent,
+    DiscoveryOptions, ProbeNewline, PromptTracker, EchoCapture, EchoLayout, EchoPolicy, EchoWaitEnd,
+    CommandOptions, CommandSession, CompletionMode,
+    vendors::{PromptProfile, linux::LinuxPrompt, network_cli::NetworkCliPrompt, junos::JunosPrompt}};
 use std::{path::PathBuf, time::Duration};
 use tokio::time::Instant;
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum PromptDriver { Linux, NetworkCli, Junos }
+
+impl PromptDriver {
+    fn profile(self) -> &'static dyn PromptProfile {
+        match self {
+            Self::Linux => &LinuxPrompt,
+            Self::NetworkCli => &NetworkCliPrompt,
+            Self::Junos => &JunosPrompt,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum EchoPolicyArg { Required, Optional, Disabled }
+
+impl From<EchoPolicyArg> for EchoPolicy {
+    fn from(value: EchoPolicyArg) -> Self {
+        match value {
+            EchoPolicyArg::Required => Self::Required,
+            EchoPolicyArg::Optional => Self::Optional,
+            EchoPolicyArg::Disabled => Self::Disabled,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum CompletionArg { Prompt, Timing, Hybrid }
+
+impl From<CompletionArg> for CompletionMode {
+    fn from(value: CompletionArg) -> Self {
+        match value {
+            CompletionArg::Prompt => Self::Prompt,
+            CompletionArg::Timing => Self::Timing,
+            CompletionArg::Hybrid => Self::Hybrid,
+        }
+    }
+}
+
 #[derive(Parser)]
-#[command(version, about = "Raw SSH PTY diagnostic (not a prompt-aware command engine)")]
+#[command(version, about = "Asynchronous SSH CLI command engine and diagnostics",
+    group(clap::ArgGroup::new("echo_mode").args(["verify_echo", "execute"])))]
 struct Args {
     #[arg(long)]
     host: String,
@@ -24,6 +67,40 @@ struct Args {
     key_passphrase: bool,
     #[arg(long)]
     command: Option<String>,
+    /// Confirm an idle shell prompt using an explicit profile and blank-line probe.
+    #[arg(long, value_enum, conflicts_with = "command")]
+    discover_prompt: Option<PromptDriver>,
+    /// Discover a prompt, execute one command, and verify/remove its echo.
+    #[arg(long, value_enum, requires = "command", conflicts_with = "discover_prompt")]
+    verify_echo: Option<PromptDriver>,
+    /// Execute a command with the selected prompt profile and completion policy.
+    #[arg(long, value_enum, requires = "command", conflicts_with = "discover_prompt")]
+    execute: Option<PromptDriver>,
+    /// Command completion policy (default: hybrid).
+    #[arg(long, value_enum, requires = "execute")]
+    completion: Option<CompletionArg>,
+    /// Quiet interval for hybrid completion in ms (default: 300).
+    #[arg(long, requires = "execute")]
+    hybrid_quiet_ms: Option<u64>,
+    /// Use CR rather than LF for discovery and the command terminator.
+    #[arg(long, requires = "execute")]
+    command_cr: bool,
+    /// Echo policy for the opt-in echo diagnostic (default: required).
+    #[arg(long, value_enum, requires = "echo_mode")]
+    echo_policy: Option<EchoPolicyArg>,
+    /// Additionally accept the exact confirmed rendered prompt before the echo.
+    #[arg(long, requires = "echo_mode")]
+    echo_with_prompt: bool,
+    /// Absolute echo wait budget in ms (default: 3000).
+    #[arg(long, requires = "echo_mode")]
+    echo_timeout_ms: Option<u64>,
+
+    /// Required quiet interval for each discovery capture (milliseconds).
+    #[arg(long, default_value_t = 300)]
+    prompt_quiet_ms: u64,
+    /// Send CR instead of LF for the blank-line prompt probe.
+    #[arg(long, requires = "discover_prompt")]
+    prompt_probe_cr: bool,
     #[arg(long, default_value_t = 30)]
     timeout: u64,
     #[arg(long, default_value_t = 2000)]
@@ -64,6 +141,25 @@ async fn collect(cli: &mut CliTransport, overall: Duration, idle: Duration)
     }
 }
 
+/// Diagnostic tail collection, not a command completion engine. Reuse the
+/// exact capture that resolved the echo, including any coalesced payload.
+async fn collect_echo_tail(cli: &mut CliTransport, capture: &mut EchoCapture,
+    deadline: Instant, idle: Duration) -> Result<End> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "overall read timeout");
+        let saw_data = !capture.raw().is_empty();
+        let wait = if saw_data { idle.min(remaining) } else { remaining };
+        match cli.read(wait).await? {
+            ReadEvent::Data(data) => capture.push(&data)?,
+            ReadEvent::ExtendedData { .. } => bail!("unexpected extended SSH data during echo diagnostic"),
+            ReadEvent::Closed => return Ok(End::Closed),
+            ReadEvent::Timeout if saw_data && wait == idle => return Ok(End::Idle),
+            ReadEvent::Timeout => bail!("read deadline reached before idle interval completed"),
+        }
+    }
+}
+
 // Do not execute escape sequences received from a remote host in the local terminal.
 fn visible(data: &[u8]) -> String {
     String::from_utf8_lossy(data).chars().map(|ch| match ch {
@@ -84,7 +180,33 @@ async fn main() -> Result<()> {
     }
     let limit = Duration::from_secs(args.timeout);
     let idle = Duration::from_millis(args.idle_ms);
-    ensure!(idle < limit, "idle timeout must be shorter than overall timeout");
+    if args.discover_prompt.is_none() && args.execute.is_none() {
+        ensure!(idle < limit, "idle timeout must be shorter than overall timeout");
+    }
+    let prompt_quiet = Duration::from_millis(args.prompt_quiet_ms);
+    if args.discover_prompt.is_some() || args.verify_echo.is_some() || args.execute.is_some() {
+        ensure!(!prompt_quiet.is_zero() && prompt_quiet < limit,
+            "prompt quiet period must be positive and shorter than timeout");
+    }
+    let echo_timeout = Duration::from_millis(args.echo_timeout_ms.unwrap_or(3000));
+    if args.verify_echo.is_some() || args.execute.is_some() {
+        ensure!(!echo_timeout.is_zero(), "echo timeout must be positive");
+        // Validate the command before opening the connection or sending a probe.
+        EchoCapture::new(args.command.as_deref().expect("clap requires command"),
+            args.echo_policy.unwrap_or(EchoPolicyArg::Required).into(), EchoLayout::Bare)?;
+    }
+    let command_options = CommandOptions {
+        mode: args.completion.unwrap_or(CompletionArg::Hybrid).into(),
+        timeout: limit,
+        echo_timeout,
+        idle_timeout: idle,
+        prompt_quiet: Duration::from_millis(args.hybrid_quiet_ms.unwrap_or(300)),
+        echo_policy: args.echo_policy.unwrap_or(EchoPolicyArg::Required).into(),
+        accept_prompt_prefix: args.echo_with_prompt,
+        newline: if args.command_cr { ProbeNewline::Cr } else { ProbeNewline::Lf },
+        ..Default::default()
+    };
+    if args.execute.is_some() { command_options.validate()?; }
     let auth = match args.key {
         Some(path) => AuthMethod::PrivateKey {
             path,
@@ -104,6 +226,78 @@ async fn main() -> Result<()> {
     eprintln!("SSH authenticated; PTY and shell accepted.");
 
     let run: Result<()> = async {
+        if let Some(driver) = args.discover_prompt {
+            let mut tracker = PromptTracker::new();
+            let result = tracker.discover(&mut cli, driver.profile(), DiscoveryOptions {
+                quiet_period: prompt_quiet,
+                timeout: limit,
+                newline: if args.prompt_probe_cr { ProbeNewline::Cr } else { ProbeNewline::Lf },
+            }).await?;
+            println!("Discovered prompt: {}", visible(result.prompt.text().as_bytes()));
+            println!("Prompt kind: {:?}", result.prompt.kind());
+            println!("Confirmed by independent blank-line probe.");
+            return Ok(());
+        }
+
+        if let Some(driver) = args.execute {
+            let mut session = CommandSession::discover(&mut cli, driver.profile(), DiscoveryOptions {
+                quiet_period: prompt_quiet, timeout: limit, newline: command_options.newline,
+            }).await?;
+            println!("Discovered prompt: {}", visible(session.prompt().text().as_bytes()));
+            let outcome = session.execute(args.command.as_deref().expect("clap requires command"),
+                command_options).await?;
+            println!("Completion reason: {:?}", outcome.reason());
+            println!("Echo status: {:?}", outcome.echo_status());
+            println!("Final prompt matched: {}", outcome.prompt_matched());
+            println!("Session state: {:?}", outcome.session_state());
+            println!("Elapsed: {} ms", outcome.elapsed().as_millis());
+            println!("--- command payload ({} raw bytes) ---\n{}",
+                outcome.raw().len(), visible(outcome.output().as_bytes()));
+            if let Some(error) = outcome.error() {
+                eprintln!("Command engine error: {}", visible(error.as_bytes()));
+            }
+            if outcome.reason() == router_connect_rs::CompletionReason::Idle && !outcome.prompt_matched() {
+                eprintln!("Idle-based completion without a confirmed final prompt; session must not be reused.");
+            }
+            ensure!(outcome.completed(), "command completion failed: {:?}", outcome.reason());
+            return Ok(());
+        }
+
+        if let Some(driver) = args.verify_echo {
+            let mut tracker = PromptTracker::new();
+            let discovery = tracker.discover(&mut cli, driver.profile(), DiscoveryOptions {
+                quiet_period: prompt_quiet, timeout: limit, newline: ProbeNewline::Lf,
+            }).await?;
+            let command = args.command.as_deref().expect("clap requires command");
+            let policy = args.echo_policy.unwrap_or(EchoPolicyArg::Required).into();
+            let layout = if args.echo_with_prompt {
+                EchoLayout::BareOrPromptPrefix(discovery.confirmation.current_line())
+            } else { EchoLayout::Bare };
+            let mut capture = EchoCapture::new(command, policy, layout)?;
+            let deadline = Instant::now().checked_add(limit).ok_or_else(|| anyhow::anyhow!("command deadline overflow"))?;
+            cli.write(format!("{command}\n").as_bytes(), limit).await?;
+            let wait = capture.wait_for_echo(&mut cli,
+                echo_timeout.min(deadline.saturating_duration_since(Instant::now()))).await?;
+
+            // A required echo failure is fail-closed. It never triggers a
+            // resend or continuation of a possibly desynchronized session.
+            let end = if wait == EchoWaitEnd::Closed {
+                "Closed".to_owned()
+            } else if !capture.accepted() {
+                "EchoRejected".to_owned()
+            } else {
+                format!("{:?}", collect_echo_tail(&mut cli, &mut capture, deadline, idle).await?)
+            };
+            capture.finish()?;
+            println!("Discovered prompt: {}", visible(discovery.prompt.text().as_bytes()));
+            println!("Echo status: {:?}", capture.status());
+            println!("--- normalized command stream ({end}, {} raw bytes) ---\n{}",
+                capture.raw().len(), visible(capture.output().as_bytes()));
+            eprintln!("Echo diagnostic only; final command completion is not validated.");
+            ensure!(capture.accepted(), "required command echo not verified");
+            return Ok(());
+        }
+
         let (initial, end) = collect(&mut cli, limit, idle).await?;
         println!("--- initial stream ({end:?}, {} bytes) ---\n{}", initial.len(), visible(&initial));
         ensure!(end == End::Idle, "shell closed before the test command");
@@ -153,6 +347,40 @@ mod tests {
     fn passphrase_prompt_requires_key() {
         let mut argv = BASE.to_vec();
         argv.push("--key-passphrase");
+        assert!(Args::try_parse_from(argv).is_err());
+    }
+
+    #[test]
+    fn prompt_discovery_is_opt_in_and_conflicts_with_command() {
+        assert!(Args::try_parse_from(BASE.iter().copied()).unwrap().discover_prompt.is_none());
+        let mut argv = BASE.to_vec();
+        argv.extend(["--discover-prompt", "network-cli", "--prompt-probe-cr"]);
+        assert!(Args::try_parse_from(argv.iter().copied()).is_ok());
+        argv.extend(["--command", "show version"]);
+        assert!(Args::try_parse_from(argv).is_err());
+    }
+
+    #[test]
+    fn echo_diagnostic_requires_command_and_is_opt_in() {
+        assert!(Args::try_parse_from(BASE.iter().copied()).unwrap().verify_echo.is_none());
+        let mut argv = BASE.to_vec();
+        argv.extend(["--verify-echo", "linux"]);
+        assert!(Args::try_parse_from(argv.iter().copied()).is_err());
+        argv.extend(["--command", "whoami", "--echo-policy", "optional"]);
+        assert!(Args::try_parse_from(argv.iter().copied()).is_ok());
+        argv.extend(["--discover-prompt", "linux"]);
+        assert!(Args::try_parse_from(argv).is_err());
+    }
+
+    #[test]
+    fn command_engine_is_opt_in_and_diagnostic_modes_are_exclusive() {
+        assert!(Args::try_parse_from(BASE.iter().copied()).unwrap().execute.is_none());
+        let mut argv = BASE.to_vec();
+        argv.extend(["--execute", "linux", "--completion", "hybrid"]);
+        assert!(Args::try_parse_from(argv.iter().copied()).is_err());
+        argv.extend(["--command", "whoami", "--echo-policy", "optional"]);
+        assert!(Args::try_parse_from(argv.iter().copied()).is_ok());
+        argv.extend(["--verify-echo", "linux"]);
         assert!(Args::try_parse_from(argv).is_err());
     }
 

@@ -63,3 +63,74 @@ offline CLI and embedded SSH scenarios without external credentials. The live
 OpenSSH scenarios remain opt-in for independent interoperability coverage.
 The fixture is intentionally single-session and single-in-flight-command;
 additional vendor profiles and interactive state machines are future work.
+
+## Terminal Parser (0.2.0)
+
+```bash
+cargo test --test terminal_parser
+cargo test --test cucumber -- --tags @terminal
+cargo test --test mock_transport
+cargo test
+```
+
+The same deterministic byte fixtures are shared by native regression tests
+and Cucumber scenarios. Every fixture is tested at every possible two-chunk
+split and byte-by-byte. Native tests also cover incremental views, resource
+limits, unsupported commands and malformed/incomplete input. The mock
+transport integration test passes real SSH read chunks to the parser.
+No real router, external account or new runtime dependency is needed.
+
+## Prompt Discovery & Detection (0.3.0)
+
+```bash
+cargo test --test prompt_detection
+cargo test --test mock_transport -- --nocapture
+cargo test --test cucumber -- --tags @prompt
+cargo test
+```
+
+Native grammar and exact detection tests cover Linux, a shared EOS/FRR/IOS-like
+grammar, Junos, extension via an explicit custom profile, arbitrary SSH chunk
+boundaries, pending terminal sequences and false positives.
+The embedded SSH fixture now responds to a blank newline with fragmented prompt
+output and supports three scripted transitions (`jump mock-router`,
+`jump unstable`, `exit`) on its single SSH channel. No real shell is launched.
+BDD exercises valid confirmation, transition and return, changed confirmation
+and deadline without a matching profile. Existing raw CLI and terminal fixtures
+remain in the suite.
+
+## Echo Verification & Removal (0.4.0)
+
+```bash
+cargo test --test echo_verification
+cargo test --test mock_transport -- --nocapture
+cargo test --test cucumber -- --tags @echo
+cargo test
+```
+
+Native tests cover every two-chunk split of an echo and its output, incomplete
+echo, repeated payload, exact whitespace/prefix, optional/disabled policy,
+UTF-8/control normalization and parser limits. Real SSH fixture tests cover
+fragmented/coalesced writes, optional missing echo, late data after an absolute
+echo timeout, and the explicitly learned prompt prefix. Seven Cucumber
+scenarios exercise the public CLI and inspect the normalized stream directly
+without the older test-helper echo stripping. The scripted mock still launches
+no real shell; the fixture-specific stopping conditions in native tests do not
+implement production command completion.
+
+## Command Completion Engine (0.5.0)
+
+```bash
+cargo test --test command_options
+cargo test --test mock_transport -- --nocapture
+cargo test --test cucumber -- --tags @command
+cargo test
+```
+
+Options tests cover defaults and validation before any send. SSH integration
+tests verify all three modes; delayed and continuous output; a transient
+exact prompt; echo timeout; missing prompt; no received bytes; cancellation;
+and two sequential commands over one authenticated session. Nine Cucumber
+scenarios exercise CLI result metadata, partial output, exact payload line
+counts, timeout rejection and conservative session readiness.
+The existing diagnostics and all previous suites remain part of regression.

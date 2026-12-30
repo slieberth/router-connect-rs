@@ -1,5 +1,11 @@
 mod mock_ssh;
 
+#[path = "fixtures/terminal.rs"]
+mod terminal_fixtures;
+use router_connect_rs::{TerminalParser, AuthMethod, CliTransport, ConnectConfig,
+    DiscoveryOptions, DiscoveryResult, PromptTracker,
+    vendors::{PromptProfile, linux::LinuxPrompt, network_cli::NetworkCliPrompt, junos::JunosPrompt}};
+
 #[path = "bdd/allure.rs"]
 mod allure;
 
@@ -17,6 +23,12 @@ const LOGIN_OK: &str = "SSH authenticated; PTY and shell accepted.";
 #[derive(Default, cucumber::World)]
 struct BddWorld {
     output: Option<Output>,
+    terminal_fixture: Option<&'static terminal_fixtures::Fixture>,
+    terminal: Option<TerminalParser>,
+    prompt_transport: Option<CliTransport>,
+    prompt_tracker: PromptTracker,
+    prompt_capture: Option<DiscoveryResult>,
+    prompt_error: Option<String>,
     mock: Option<mock_ssh::MockServer>,
     command: Option<String>,
     key: Option<PathBuf>,
@@ -78,7 +90,7 @@ impl BddWorld {
     }
 
     // Test helper only: work on the diagnostic CLI's escaped representation.
-    // The production Terminal Parser is deliberately NOT implemented here.
+    // The diagnostic CLI contract is intentionally separate from the Terminal Parser.
     fn command_lines(&self) -> Vec<String> {
         let stdout = self.stdout();
         let Some((_, body)) = stdout.split_once("--- command stream (") else { return vec![]; };
@@ -106,7 +118,8 @@ impl BddWorld {
         let output = self.output.as_ref()?;
         let stdout = self.stdout();
         let safe_stdout = if self.key.is_some() {
-            stdout.find("--- command stream (").map(|i| &stdout[i..]).unwrap_or("")
+            stdout.find("--- command stream (").or_else(|| stdout.find("Completion reason: ")).or_else(|| stdout.find("Echo status: "))
+                .map(|i| &stdout[i..]).unwrap_or("")
         } else { stdout.as_str() };
         Some(format!("Command: {}\nExit status: {}\n\nSTDOUT\n{}\n\nSTDERR\n{}",
             self.command.as_deref().unwrap_or("(CLI invocation)"), output.status, safe_stdout, self.stderr()))
@@ -244,6 +257,183 @@ fn prompt_absent(w: &mut BddWorld) { w.check("Then the final shell prompt is abs
 #[then("the command payload is empty")]
 fn empty_payload(w: &mut BddWorld) { w.check("Then the command payload is empty", w.payload_lines().is_empty(), "Unexpected command payload"); }
 
+#[given(regex = r#"^terminal fixture "(.+)"$"#)]
+fn terminal_fixture(w: &mut BddWorld, name: String) {
+    w.terminal_fixture = terminal_fixtures::fixture(&name);
+    w.check(&format!("Given terminal fixture {name}"), w.terminal_fixture.is_some(), "Unknown terminal fixture");
+}
+
+#[when(regex = r"^I normalize the fixture in chunks of (\d+) bytes$")]
+fn normalize_fixture(w: &mut BddWorld, size: usize) {
+    let start = allure::now_ms();
+    let mut parser = TerminalParser::new();
+    let f = w.terminal_fixture.expect("Missing terminal fixture");
+    assert!(size > 0);
+    let result = f.raw.chunks(size).try_for_each(|chunk| parser.push(chunk))
+        .and_then(|_| parser.finish());
+    w.terminal = Some(parser);
+    w.record(&format!("When I normalize the fixture in chunks of {size} bytes"), start,
+        result.is_ok(), "Terminal normalization failed");
+}
+
+#[then("the normalized terminal output matches the fixture")]
+fn normalized_matches(w: &mut BddWorld) {
+    let ok = w.terminal.as_ref().unwrap().text() == w.terminal_fixture.unwrap().expected;
+    w.check("Then the normalized terminal output matches the fixture", ok, "Normalized terminal output differs");
+}
+
+#[then("the raw terminal bytes remain unchanged")]
+fn raw_unchanged(w: &mut BddWorld) {
+    let ok = w.terminal.as_ref().unwrap().raw() == w.terminal_fixture.unwrap().raw;
+    w.check("Then the raw terminal bytes remain unchanged", ok, "Raw terminal bytes differ");
+}
+
+#[when("I request Linux prompt discovery via the CLI")]
+async fn cli_prompt_discovery(w: &mut BddWorld) {
+    let mut args = w.ssh_args(w.key.as_ref().unwrap(), w.fingerprint.as_deref().unwrap());
+    args.extend(cli_args(&["--discover-prompt", "linux"]));
+    invoke(w, "When I request Linux prompt discovery via the CLI", args).await;
+}
+
+#[when(regex = r#"^I discover the prompt using "(.+)"$"#)]
+async fn discover_prompt_step(w: &mut BddWorld, profile: String) {
+    let start = allure::now_ms();
+    if w.prompt_transport.is_none() {
+        let mock = w.mock.as_ref().expect("Missing embedded SSH fixture");
+        let config = ConnectConfig {
+            host: "127.0.0.1".into(), port: mock.port(), username: "tester".into(),
+            host_fingerprints: vec![mock.fingerprint().into()], connect_timeout: Duration::from_secs(5),
+            terminal: "vt100".into(), columns: 200, rows: 80,
+        };
+        let auth = AuthMethod::Password(mock.password().to_owned());
+        match CliTransport::connect_with_auth(config, auth).await {
+            Ok(cli) => w.prompt_transport = Some(cli),
+            Err(_) => {
+                w.record("When I connect for prompt discovery", start, false, "Cannot connect to embedded SSH fixture");
+                return;
+            }
+        }
+    }
+    let driver: &dyn PromptProfile = match profile.as_str() {
+        "linux" => &LinuxPrompt,
+        "network-cli" => &NetworkCliPrompt,
+        "junos" => &JunosPrompt,
+        _ => panic!("Unknown prompt profile"),
+    };
+    w.prompt_capture = None;
+    w.prompt_error = None;
+    match w.prompt_tracker.discover(w.prompt_transport.as_mut().unwrap(), driver, DiscoveryOptions {
+        quiet_period: Duration::from_millis(150),
+        timeout: Duration::from_secs(3),
+        ..Default::default()
+    }).await {
+        Ok(result) => w.prompt_capture = Some(result),
+        Err(error) => w.prompt_error = Some(error.to_string()),
+    }
+    // A negative discovery outcome is asserted in a Then step.
+    w.record(&format!("When I discover the prompt using {profile}"), start, true, "");
+}
+
+#[when(regex = r#"^I send mock transition "(.+)"$"#)]
+async fn prompt_transition(w: &mut BddWorld, command: String) {
+    let start = allure::now_ms();
+    w.prompt_tracker.invalidate();
+    w.prompt_capture = None;
+    w.prompt_error = None;
+    let result = w.prompt_transport.as_mut().expect("Missing SSH session")
+        .write(format!("{command}\n").as_bytes(), Duration::from_secs(5)).await;
+    w.record(&format!("When I send mock transition {command}"), start, result.is_ok(), "Mock transition write failed");
+}
+
+#[then(regex = r#"^the learned prompt is "(.+)"$"#)]
+fn learned_prompt(w: &mut BddWorld, expected: String) {
+    let ok = w.prompt_tracker.current().is_some_and(|p| p.text() == expected.as_str())
+        && w.prompt_error.is_none();
+    w.check(&format!("Then the learned prompt is {expected}"), ok, "Learned prompt differs or discovery failed");
+}
+
+#[then("a fresh probe confirmed the prompt")]
+fn confirmed_prompt(w: &mut BddWorld) {
+    let ok = w.prompt_capture.as_ref().is_some_and(|report|
+        !report.initial.raw().is_empty() && !report.confirmation.raw().is_empty()
+            && w.prompt_tracker.detect(&report.initial) && w.prompt_tracker.detect(&report.confirmation));
+    w.check("Then a fresh probe confirmed the prompt", ok, "No independent confirmed prompt capture");
+}
+
+#[then(regex = r#"^active line "(.+)" is not a detected prompt$"#)]
+fn rejected_line(w: &mut BddWorld, line: String) {
+    let mut parser = TerminalParser::new();
+    parser.push(line.as_bytes()).unwrap();
+    let ok = w.prompt_tracker.current().is_some() && !w.prompt_tracker.detect(&parser);
+    w.check("Then the active line is not a detected prompt", ok, "Unexpected prompt match");
+}
+
+#[then("a completed output line containing the prompt is not a match")]
+fn rejected_completed_line(w: &mut BddWorld) {
+    let mut parser = TerminalParser::new();
+    let text = format!("{}\r\nadditional output", w.prompt_tracker.current().unwrap().text());
+    parser.push(text.as_bytes()).unwrap();
+    w.check("Then a completed output line containing the prompt is not a match",
+        !w.prompt_tracker.detect(&parser), "Matched historical output instead of active line");
+}
+
+#[then(regex = r#"^prompt discovery fails with "(.+)"$"#)]
+fn discovery_failed(w: &mut BddWorld, expected: String) {
+    let ok = w.prompt_error.as_ref().is_some_and(|error| error.contains(&expected));
+    w.check("Then prompt discovery fails with the expected error", ok, "Unexpected discovery result");
+}
+
+#[then("no prompt is learned")]
+fn no_learned_prompt(w: &mut BddWorld) {
+    w.check("Then no prompt is learned", w.prompt_tracker.current().is_none(), "Unexpected learned identity");
+}
+
+#[when(regex = r#"^I run the echo diagnostic for "(.+)" with policy "(.+)" layout "(.+)" and echo timeout (\d+) ms$"#)]
+async fn cli_echo_diagnostic(w: &mut BddWorld, command: String, policy: String, layout: String, echo_timeout: u64) {
+    let mut args = w.ssh_args(w.key.as_ref().unwrap(), w.fingerprint.as_deref().unwrap());
+    args.extend(cli_args(&["--verify-echo", "linux", "--command", &command,
+        "--echo-policy", &policy, "--echo-timeout-ms", &echo_timeout.to_string(),
+        "--idle-ms", "300", "--prompt-quiet-ms", "150"]));
+    if layout == "prefixed" { args.push("--echo-with-prompt".into()); }
+    else { assert_eq!(layout, "bare"); }
+    w.command = Some(command.clone());
+    invoke(w, &format!("When I run echo diagnostic for {command}"), args).await;
+}
+
+// Do not use the older raw CLI helper: it removes the echo itself. Here the
+// assertions inspect precisely the production CLI's derived normalized view.
+#[then(regex = r#"^normalized command stream contains line "(.+)" exactly (\d+) times$"#)]
+fn normalized_line_count(w: &mut BddWorld, expected: String, count: usize) {
+    let stdout = w.stdout();
+    let stream = stdout.split_once("--- normalized command stream (")
+        .and_then(|(_, rest)| rest.split_once('\n')).map(|(_, body)| body);
+    let ok = stream.is_some_and(|body| body.lines().filter(|line| *line == expected.as_str()).count() == count);
+    w.check(&format!("Then normalized command stream contains {expected} exactly {count} times"),
+        ok, "Normalized stream missing or unexpected exact line count");
+}
+
+#[when(regex = r#"^I execute command "(.+)" in "(.+)" mode with idle (\d+) ms timeout (\d+) s echo policy "(.+)" and echo timeout (\d+) ms$"#)]
+async fn cli_command_engine(w: &mut BddWorld, command: String, mode: String, idle: u64,
+    timeout_secs: u64, policy: String, echo_timeout: u64) {
+    let mut args = w.ssh_args(w.key.as_ref().unwrap(), w.fingerprint.as_deref().unwrap());
+    args.extend(cli_args(&["--execute", "linux", "--command", &command,
+        "--completion", &mode, "--idle-ms", &idle.to_string(), "--timeout", &timeout_secs.to_string(),
+        "--echo-policy", &policy, "--echo-timeout-ms", &echo_timeout.to_string(),
+        "--prompt-quiet-ms", "150", "--hybrid-quiet-ms", "200"]));
+    w.command = Some(command.clone());
+    invoke(w, &format!("When I execute {command} in {mode} mode"), args).await;
+}
+
+#[then(regex = r#"^command payload contains line "(.+)" exactly (\d+) times$"#)]
+fn command_payload_line_count(w: &mut BddWorld, expected: String, count: usize) {
+    let stdout = w.stdout();
+    let stream = stdout.split_once("--- command payload (")
+        .and_then(|(_, rest)| rest.split_once('\n')).map(|(_, body)| body);
+    let ok = stream.is_some_and(|body| body.lines().filter(|line| *line == expected.as_str()).count() == count);
+    w.check(&format!("Then command payload contains {expected} exactly {count} times"),
+        ok, "Command payload missing or unexpected exact line count");
+}
+
 #[tokio::main]
 async fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -258,6 +448,9 @@ async fn main() {
             async move {
                 let mut world = world;
                 if let Some(w) = world.as_deref_mut() {
+                    if let Some(cli) = w.prompt_transport.take() {
+                        let _ = cli.disconnect(Duration::from_secs(5)).await;
+                    }
                     if let Some(server) = w.mock.take() { server.stop().await.expect("Mock SSH cleanup failed"); }
                 }
                 let status = match event {

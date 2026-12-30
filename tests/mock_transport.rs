@@ -56,3 +56,371 @@ async fn public_key_authentication_over_real_ssh() {
     cli.disconnect(Duration::from_secs(5)).await.unwrap();
     server.stop().await.unwrap();
 }
+
+#[tokio::test]
+async fn terminal_parser_over_real_ssh() {
+    use router_connect_rs::TerminalParser;
+    let server = mock_ssh::MockServer::start().await.unwrap();
+    let mut cli = CliTransport::connect_with_auth(config(&server), AuthMethod::PrivateKey {
+        path: server.key_path().to_path_buf(), passphrase: None,
+    }).await.unwrap();
+    read_until_prompt(&mut cli).await;
+    cli.write(b"show version\n", Duration::from_secs(5)).await.unwrap();
+    let mut parser = TerminalParser::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match cli.read(Duration::from_secs(5)).await.unwrap() {
+                ReadEvent::Data(data) => parser.push(&data).unwrap(),
+                _ => panic!("expected data before mock prompt"),
+            }
+            if parser.raw().ends_with(b"tester@mock:~$ ") { break; }
+        }
+    }).await.expect("mock prompt timed out");
+    parser.finish().unwrap();
+    assert_eq!(parser.text(), "show version\nMock OS 1.0\ntester@mock:~$ ");
+    assert_eq!(parser.raw(), b"show version\r\nMock OS 1.0\r\ntester@mock:~$ ");
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+fn discovery_options() -> router_connect_rs::DiscoveryOptions {
+    router_connect_rs::DiscoveryOptions {
+        quiet_period: Duration::from_millis(150),
+        timeout: Duration::from_secs(5),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn prompt_discovery_rediscovery_and_return_on_same_ssh_channel() {
+    use router_connect_rs::{PromptTracker, PromptKind, TerminalParser, vendors::{linux::LinuxPrompt, network_cli::NetworkCliPrompt}};
+    let server = mock_ssh::MockServer::start().await.unwrap();
+    let mut cli = CliTransport::connect_with_auth(config(&server), AuthMethod::PrivateKey {
+        path: server.key_path().to_path_buf(), passphrase: None,
+    }).await.unwrap();
+    let mut tracker = PromptTracker::new();
+    let result = tracker.discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+    assert_eq!(result.prompt.text(), "tester@mock:~$");
+    assert_eq!(result.prompt.kind(), PromptKind::ShellUser);
+    assert_eq!(result.confirmation.raw(), b"\r\ntester@mock:~$ ");
+    assert!(tracker.detect(&result.confirmation));
+
+    tracker.invalidate();
+    assert!(!tracker.detect(&result.confirmation));
+    cli.write(b"jump mock-router\n", Duration::from_secs(5)).await.unwrap();
+    let router = tracker.discover(&mut cli, &NetworkCliPrompt, discovery_options()).await.unwrap();
+    assert_eq!(router.prompt.text(), "edge01#");
+    assert!(router.initial.text().contains("transient#\n"));
+    assert!(tracker.detect(&router.confirmation));
+    assert!(!tracker.detect(&result.confirmation));
+    let mut false_output = TerminalParser::new();
+    false_output.push(b"edge01#\r\nmore output").unwrap();
+    assert!(!tracker.detect(&false_output));
+
+    tracker.invalidate();
+    cli.write(b"exit\n", Duration::from_secs(5)).await.unwrap();
+    let returned = tracker.discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+    assert_eq!(returned.prompt, result.prompt);
+    assert!(!tracker.detect(&router.confirmation));
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn changed_probe_prompt_is_not_learned_and_old_identity_is_invalidated() {
+    use router_connect_rs::{PromptTracker, vendors::{linux::LinuxPrompt, network_cli::NetworkCliPrompt}};
+    let server = mock_ssh::MockServer::start().await.unwrap();
+    let mut cli = CliTransport::connect_with_auth(config(&server), AuthMethod::PrivateKey {
+        path: server.key_path().to_path_buf(), passphrase: None,
+    }).await.unwrap();
+    let mut tracker = PromptTracker::new();
+    tracker.discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+    cli.write(b"jump unstable\n", Duration::from_secs(5)).await.unwrap();
+    let result = tracker.discover(&mut cli, &NetworkCliPrompt, discovery_options()).await;
+    assert!(matches!(result, Err(e) if e.to_string().contains("prompt changed during discovery")));
+    assert!(tracker.current().is_none());
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn wrong_profile_hits_absolute_deadline() {
+    use router_connect_rs::{PromptTracker, DiscoveryOptions, vendors::network_cli::NetworkCliPrompt};
+    let server = mock_ssh::MockServer::start().await.unwrap();
+    let mut cli = CliTransport::connect_with_auth(config(&server), AuthMethod::PrivateKey {
+        path: server.key_path().to_path_buf(), passphrase: None,
+    }).await.unwrap();
+    let mut tracker = PromptTracker::new();
+    let result = tracker.discover(&mut cli, &NetworkCliPrompt, DiscoveryOptions {
+        quiet_period: Duration::from_millis(50), timeout: Duration::from_millis(500), ..Default::default()
+    }).await;
+    assert!(matches!(result, Err(e) if e.to_string().contains("deadline exceeded")));
+    assert!(tracker.current().is_none());
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+async fn echo_session() -> (mock_ssh::MockServer, CliTransport, router_connect_rs::DiscoveryResult) {
+    use router_connect_rs::{PromptTracker, vendors::linux::LinuxPrompt};
+    let server = mock_ssh::MockServer::start().await.unwrap();
+    let mut cli = CliTransport::connect_with_auth(config(&server), AuthMethod::PrivateKey {
+        path: server.key_path().to_path_buf(), passphrase: None,
+    }).await.unwrap();
+    let mut tracker = PromptTracker::new();
+    let discovery = tracker.discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+    (server, cli, discovery)
+}
+
+// Fixture-specific end condition only: the production command completion
+// engine is deliberately not implemented by these tests.
+async fn read_echo_to_mock_prompt(cli: &mut CliTransport, capture: &mut router_connect_rs::EchoCapture) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !capture.raw().ends_with(b"tester@mock:~$ ") {
+            match cli.read(Duration::from_secs(5)).await.unwrap() {
+                ReadEvent::Data(data) => capture.push(&data).unwrap(),
+                _ => panic!("expected data before mock prompt"),
+            }
+        }
+    }).await.expect("mock prompt timed out");
+    capture.finish().unwrap();
+}
+
+#[tokio::test]
+async fn echo_verification_retains_fragmented_and_coalesced_output_over_ssh() {
+    use router_connect_rs::{EchoCapture, EchoLayout, EchoPolicy, EchoStatus, EchoWaitEnd};
+    for (command, output) in [
+        ("show version", "Mock OS 1.0\ntester@mock:~$ "),
+        ("echo repeated", "echo repeated\ntester@mock:~$ "),
+    ] {
+        let (server, mut cli, discovery) = echo_session().await;
+        let mut capture = EchoCapture::new(command, EchoPolicy::Required, EchoLayout::Bare).unwrap();
+        cli.write(format!("{command}\n").as_bytes(), Duration::from_secs(5)).await.unwrap();
+        assert_eq!(capture.wait_for_echo(&mut cli, Duration::from_secs(2)).await.unwrap(), EchoWaitEnd::Resolved);
+        assert_eq!(capture.status(), EchoStatus::Verified);
+        read_echo_to_mock_prompt(&mut cli, &mut capture).await;
+        assert_eq!(capture.output(), output);
+        assert!(discovery.prompt.matches(capture.terminal()));
+        assert!(capture.raw().starts_with(command.as_bytes()));
+        cli.disconnect(Duration::from_secs(5)).await.unwrap();
+        server.stop().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn optional_missing_echo_does_not_remove_later_matching_payload() {
+    use router_connect_rs::{EchoCapture, EchoLayout, EchoPolicy, EchoStatus, EchoWaitEnd};
+    let (server, mut cli, _) = echo_session().await;
+    let mut capture = EchoCapture::new("show noecho", EchoPolicy::Optional, EchoLayout::Bare).unwrap();
+    cli.write(b"show noecho\n", Duration::from_secs(5)).await.unwrap();
+    assert_eq!(capture.wait_for_echo(&mut cli, Duration::from_secs(2)).await.unwrap(), EchoWaitEnd::Resolved);
+    assert_eq!(capture.status(), EchoStatus::FirstLineMismatch);
+    assert!(capture.accepted());
+    read_echo_to_mock_prompt(&mut cli, &mut capture).await;
+    assert_eq!(capture.output(), "DATA WITHOUT ECHO\nshow noecho\ntester@mock:~$ ");
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn echo_timeout_freezes_decision_even_if_late_echo_arrives() {
+    use router_connect_rs::{EchoCapture, EchoLayout, EchoPolicy, EchoStatus, EchoWaitEnd};
+    let (server, mut cli, _) = echo_session().await;
+    let mut capture = EchoCapture::new("show slowecho", EchoPolicy::Required, EchoLayout::Bare).unwrap();
+    cli.write(b"show slowecho\n", Duration::from_secs(5)).await.unwrap();
+    assert_eq!(capture.wait_for_echo(&mut cli, Duration::from_millis(100)).await.unwrap(), EchoWaitEnd::TimedOut);
+    assert_eq!(capture.status(), EchoStatus::TimedOut);
+    assert!(!capture.accepted());
+    read_echo_to_mock_prompt(&mut cli, &mut capture).await;
+    assert_eq!(capture.status(), EchoStatus::TimedOut);
+    assert_eq!(capture.output(), "show slowecho\nSLOW OK\ntester@mock:~$ ");
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn prompt_prefixed_echo_requires_exact_discovered_rendering() {
+    use router_connect_rs::{EchoCapture, EchoLayout, EchoPolicy, EchoStatus, EchoWaitEnd};
+    let (server, mut cli, discovery) = echo_session().await;
+    let mut capture = EchoCapture::new("show prefixed", EchoPolicy::Required,
+        EchoLayout::BareOrPromptPrefix(discovery.confirmation.current_line())).unwrap();
+    cli.write(b"show prefixed\n", Duration::from_secs(5)).await.unwrap();
+    assert_eq!(capture.wait_for_echo(&mut cli, Duration::from_secs(2)).await.unwrap(), EchoWaitEnd::Resolved);
+    assert_eq!(capture.status(), EchoStatus::Verified);
+    assert_eq!(capture.echo_line(), Some("tester@mock:~$ show prefixed"));
+    read_echo_to_mock_prompt(&mut cli, &mut capture).await;
+    assert_eq!(capture.output(), "PREFIX OK\ntester@mock:~$ ");
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+async fn command_transport() -> (mock_ssh::MockServer, CliTransport) {
+    let server = mock_ssh::MockServer::start().await.unwrap();
+    let cli = CliTransport::connect_with_auth(config(&server), AuthMethod::PrivateKey {
+        path: server.key_path().to_path_buf(), passphrase: None,
+    }).await.unwrap();
+    (server, cli)
+}
+
+fn command_options(mode: router_connect_rs::CompletionMode) -> router_connect_rs::CommandOptions {
+    router_connect_rs::CommandOptions {
+        mode, timeout: Duration::from_secs(4), echo_timeout: Duration::from_secs(1),
+        idle_timeout: Duration::from_millis(250), prompt_quiet: Duration::from_millis(200),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn hybrid_waits_across_long_output_gap_and_reuses_authenticated_session() {
+    use router_connect_rs::{CommandSession, CompletionMode, CompletionReason, SessionState, EchoStatus, vendors::linux::LinuxPrompt};
+    let (server, mut cli) = command_transport().await;
+    {
+        let mut session = CommandSession::discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+        let result = session.execute("show delayed", command_options(CompletionMode::Hybrid)).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::PromptAndIdle);
+        assert_eq!(result.echo_status(), EchoStatus::Verified);
+        assert_eq!(result.output(), "START\nEND\n");
+        assert_eq!(result.final_prompt().map(str::trim_end), Some("tester@mock:~$"));
+        assert_eq!(result.session_state(), SessionState::Ready);
+        assert_eq!(result.raw(), b"show delayed\r\nSTART\r\nEND\r\ntester@mock:~$ ");
+        assert_eq!(result.normalized(), "show delayed\nSTART\nEND\ntester@mock:~$ ");
+        assert_eq!(result.echo_filtered(), "START\nEND\ntester@mock:~$ ");
+        let second = session.execute("whoami", command_options(CompletionMode::Hybrid)).await.unwrap();
+        assert_eq!(second.output(), "tester\n");
+        assert_eq!(session.state(), SessionState::Ready);
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn timing_short_idle_returns_partial_and_blocks_a_second_command() {
+    use router_connect_rs::{CommandSession, CompletionMode, CompletionReason, SessionState, vendors::linux::LinuxPrompt};
+    let (server, mut cli) = command_transport().await;
+    {
+        let mut session = CommandSession::discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+        let result = session.execute("show delayed", command_options(CompletionMode::Timing)).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::Idle);
+        assert_eq!(result.output(), "START\n");
+        assert!(!result.prompt_matched());
+        assert_eq!(session.state(), SessionState::NeedsResync);
+        assert!(session.execute("whoami", command_options(CompletionMode::Hybrid)).await.is_err());
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn prompt_mode_matches_fragmented_prompt_without_idle_requirement() {
+    use router_connect_rs::{CommandSession, CompletionMode, CompletionReason, SessionState, vendors::linux::LinuxPrompt};
+    let (server, mut cli) = command_transport().await;
+    {
+        let mut session = CommandSession::discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+        let result = session.execute("show version", command_options(CompletionMode::Prompt)).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::PromptMatched);
+        assert_eq!(result.output(), "Mock OS 1.0\n");
+        assert!(result.prompt_matched());
+        // Immediate matches do not establish a quiet boundary for reuse.
+        assert_eq!(session.state(), SessionState::NeedsResync);
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn hybrid_preserves_transient_prompt_line_and_waits_for_real_final_prompt() {
+    use router_connect_rs::{CommandSession, CompletionMode, CompletionReason, vendors::linux::LinuxPrompt};
+    let (server, mut cli) = command_transport().await;
+    {
+        let mut session = CommandSession::discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+        let result = session.execute("show falseprompt", command_options(CompletionMode::Hybrid)).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::PromptAndIdle);
+        assert_eq!(result.output(), "tester@mock:~$ \nSTILL RUNNING\n");
+        assert!(result.prompt_matched());
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn absolute_deadline_wins_over_continuous_output() {
+    use router_connect_rs::{CommandSession, CommandOptions, CompletionMode, CompletionReason, SessionState, vendors::linux::LinuxPrompt};
+    let (server, mut cli) = command_transport().await;
+    {
+        let mut session = CommandSession::discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+        let options = CommandOptions { timeout: Duration::from_millis(500), ..command_options(CompletionMode::Timing) };
+        let result = session.execute("show continuous", options).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::DeadlineExceeded);
+        assert!(result.output().starts_with("START\n"));
+        assert!(!result.prompt_matched());
+        assert_eq!(session.state(), SessionState::NeedsResync);
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn missing_prompt_reaches_deadline_with_partial_result() {
+    use router_connect_rs::{CommandSession, CommandOptions, CompletionMode, CompletionReason, vendors::linux::LinuxPrompt};
+    let (server, mut cli) = command_transport().await;
+    {
+        let mut session = CommandSession::discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+        let result = session.execute("show neverprompt", CommandOptions {
+            timeout: Duration::from_millis(500), ..command_options(CompletionMode::Hybrid)
+        }).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::DeadlineExceeded);
+        assert_eq!(result.output(), "PARTIAL\n");
+        assert!(!result.completed());
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn required_echo_timeout_rejects_even_before_completion_deadline() {
+    use router_connect_rs::{CommandSession, CommandOptions, CompletionMode, CompletionReason, EchoStatus, SessionState, vendors::linux::LinuxPrompt};
+    let (server, mut cli) = command_transport().await;
+    {
+        let mut session = CommandSession::discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+        let result = session.execute("show slowecho", CommandOptions {
+            echo_timeout: Duration::from_millis(100), ..command_options(CompletionMode::Hybrid)
+        }).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::EchoRejected);
+        assert_eq!(result.echo_status(), EchoStatus::TimedOut);
+        assert_eq!(session.state(), SessionState::NeedsResync);
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn timing_with_no_received_bytes_never_reports_idle_completion() {
+    use router_connect_rs::{CommandSession, CommandOptions, CompletionMode, CompletionReason, EchoPolicy, vendors::linux::LinuxPrompt};
+    let (server, mut cli) = command_transport().await;
+    {
+        let mut session = CommandSession::discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+        let result = session.execute("show silent", CommandOptions {
+            timeout: Duration::from_millis(500), echo_policy: EchoPolicy::Disabled,
+            ..command_options(CompletionMode::Timing)
+        }).await.unwrap();
+        assert_eq!(result.reason(), CompletionReason::DeadlineExceeded);
+        assert!(result.raw().is_empty());
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_command_keeps_session_unusable() {
+    use router_connect_rs::{CommandSession, CompletionMode, SessionState, vendors::linux::LinuxPrompt};
+    let (server, mut cli) = command_transport().await;
+    {
+        let mut session = CommandSession::discover(&mut cli, &LinuxPrompt, discovery_options()).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_millis(100),
+            session.execute("show delayed", command_options(CompletionMode::Hybrid))).await;
+        assert!(result.is_err());
+        assert_eq!(session.state(), SessionState::NeedsResync);
+        assert!(session.execute("whoami", command_options(CompletionMode::Hybrid)).await.is_err());
+    }
+    cli.disconnect(Duration::from_secs(5)).await.unwrap();
+    server.stop().await.unwrap();
+}

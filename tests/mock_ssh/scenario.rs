@@ -14,22 +14,65 @@ fn chunk(ms: u64, data: impl Into<Vec<u8>>) -> Chunk {
 pub const PROMPT: &str = "tester@mock:~$";
 
 /// No real shell is executed. All responses come from a fixed command dictionary.
-pub(super) fn response(command: &str) -> Vec<Chunk> {
+pub(super) fn response(command: &str, prompt: &str) -> Vec<Chunk> {
     match command {
+        "" => vec![
+            chunk(0, b"\r\n".to_vec()),
+            chunk(25, prompt.as_bytes()[..prompt.len()/2].to_vec()),
+            chunk(25, format!("{} ", &prompt[prompt.len()/2..]).into_bytes()),
+        ],
+        "jump mock-router" => vec![
+            chunk(0, b"jump mock-router\r\nMock context changed\r\ntransient#".to_vec()),
+            chunk(50, format!("\r\n{prompt} ").into_bytes()),
+        ],
+        "jump unstable" | "exit" => vec![
+            chunk(0, format!("{command}\r\nMock context changed\r\n").into_bytes()),
+            chunk(50, format!("{prompt} ").into_bytes()),
+        ],
+        "echo repeated" => vec![
+            chunk(0, format!("echo repeated\r\necho repeated\r\n{prompt} ").into_bytes()),
+        ],
+        "show noecho" => vec![
+            chunk(0, format!("DATA WITHOUT ECHO\r\nshow noecho\r\n{prompt} ").into_bytes()),
+        ],
+        "show prefixed" => vec![
+            chunk(0, format!("{prompt} show prefixed\r\nPREFIX OK\r\n{prompt} ").into_bytes()),
+        ],
+        "show slowecho" => vec![
+            chunk(0, b"show ".to_vec()),
+            chunk(650, format!("slowecho\r\nSLOW OK\r\n{prompt} ").into_bytes()),
+        ],
+        "show falseprompt" => vec![
+            chunk(0, format!("show falseprompt\r\n{prompt} ").into_bytes()),
+            chunk(60, b"\r\nSTILL RUNNING\r\n".to_vec()),
+            chunk(60, format!("{prompt} ").into_bytes()),
+        ],
+        "show neverprompt" => vec![
+            chunk(0, b"show neverprompt\r\nPARTIAL\r\n".to_vec()),
+        ],
+        "show silent" => vec![],
+        "show continuous" => {
+            let mut chunks = vec![chunk(0, b"show continuous\r\nSTART\r\n".to_vec())];
+            for i in 0..20 {
+                chunks.push(chunk(80, format!("LINE {i}\r\n").into_bytes()));
+            }
+            chunks.push(chunk(0, format!("{prompt} ").into_bytes()));
+            chunks
+        }
         "show version" => vec![
             chunk(0, b"show ver".to_vec()),
             chunk(50, b"sion\r\n".to_vec()),
             chunk(50, b"Mock OS 1.0\r\n".to_vec()),
-            chunk(50, b"tester@".to_vec()),
-            chunk(50, b"mock:~$ ".to_vec()),
+            chunk(50, prompt.as_bytes()[..prompt.len()/2].to_vec()),
+            chunk(50, format!("{} ", &prompt[prompt.len()/2..]).into_bytes()),
         ],
         "show delayed" => vec![
             chunk(0, b"show delayed\r\nSTART\r\n".to_vec()),
             chunk(1200, b"END\r\n".to_vec()),
-            chunk(0, format!("{PROMPT} ").into_bytes()),
+            chunk(0, format!("{prompt} ").into_bytes()),
         ],
-        "whoami" => vec![chunk(0, format!("whoami\r\ntester\r\n{PROMPT} ").into_bytes())],
-        "true" => vec![chunk(0, format!("true\r\n{PROMPT} ").into_bytes())],
-        _ => vec![chunk(0, format!("{command}\r\n% Unknown mock command\r\n{PROMPT} ").into_bytes())],
+        "whoami" => vec![chunk(0, format!("whoami\r\ntester\r\n{prompt} ").into_bytes())],
+        "true" => vec![chunk(0, format!("true\r\n{prompt} ").into_bytes())],
+        _ => vec![chunk(0, format!("{command}\r\n% Unknown mock command\r\n{prompt} ").into_bytes())],
     }
 }
