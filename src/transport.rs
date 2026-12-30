@@ -1,7 +1,8 @@
 use anyhow::{Context, Result, bail, ensure};
 use russh::{Channel, ChannelMsg, Disconnect, client};
-use russh::keys::{HashAlg, PublicKeyOrCertificate};
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use russh::keys::{HashAlg, PublicKeyOrCertificate, load_secret_key};
+use russh::keys::key::PrivateKeyWithHashAlg;
+use std::{collections::VecDeque, path::PathBuf, sync::Arc, time::Duration};
 use tokio::time::{Instant, timeout, timeout_at};
 
 pub struct ConnectConfig {
@@ -13,6 +14,15 @@ pub struct ConnectConfig {
     pub terminal: String,
     pub columns: u32,
     pub rows: u32,
+}
+
+/// Explicit authentication choice. Secrets are deliberately not Debug or Display.
+pub enum AuthMethod {
+    Password(String),
+    PrivateKey {
+        path: PathBuf,
+        passphrase: Option<String>,
+    },
 }
 
 struct HostVerifier {
@@ -51,7 +61,13 @@ pub struct CliTransport {
 }
 
 impl CliTransport {
+    /// Backward-compatible password-only entry point.
     pub async fn connect(config: ConnectConfig, password: String) -> Result<Self> {
+        Self::connect_with_auth(config, AuthMethod::Password(password)).await
+    }
+
+    /// Connect using exactly the selected authentication method; no implicit fallback.
+    pub async fn connect_with_auth(config: ConnectConfig, auth: AuthMethod) -> Result<Self> {
         ensure!(!config.host_fingerprints.is_empty(), "at least one verified host fingerprint is required");
         ensure!(config.host_fingerprints.iter().all(|fp| fp.starts_with("SHA256:")),
                 "fingerprints must use OpenSSH SHA256 format");
@@ -63,9 +79,31 @@ impl CliTransport {
             verifier,
         )).await.context("SSH connect timeout")?.context("SSH connect or host-key verification failed")?;
 
-        let result = timeout_at(deadline, session.authenticate_password(config.username, password))
-            .await.context("authentication timeout")??;
-        ensure!(result.success(), "password authentication rejected or additional authentication required");
+        let result = match auth {
+            AuthMethod::Password(password) => {
+                timeout_at(deadline, session.authenticate_password(config.username, password))
+                    .await.context("password authentication timeout")??
+            }
+            AuthMethod::PrivateKey { path, passphrase } => {
+                // Key parsing/decryption can block; keep it off the async executor.
+                let key = timeout_at(deadline, tokio::task::spawn_blocking(move || {
+                    load_secret_key(&path, passphrase.as_deref())
+                })).await.context("private key loading timeout")?
+                    .context("private key loading task failed")?
+                    .context("cannot load private key; check file format and passphrase")?;
+
+                // For RSA use the server-advertised SHA-2 algorithm if present.
+                // Never fall back to legacy RSA/SHA-1. Non-RSA keys ignore this hash.
+                let hash = timeout_at(deadline, session.best_supported_rsa_hash())
+                    .await.context("RSA algorithm negotiation timeout")??
+                    .flatten()
+                    .or(Some(HashAlg::Sha256));
+                let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
+                timeout_at(deadline, session.authenticate_publickey(config.username, key))
+                    .await.context("public key authentication timeout")??
+            }
+        };
+        ensure!(result.success(), "selected authentication rejected or additional authentication required");
 
         let channel = timeout_at(deadline, session.channel_open_session())
             .await.context("channel open timeout")??;

@@ -1,11 +1,11 @@
 use anyhow::{Result, bail, ensure};
 use clap::Parser;
-use router_connect_rs::{CliTransport, ConnectConfig, ReadEvent};
-use std::time::Duration;
+use router_connect_rs::{AuthMethod, CliTransport, ConnectConfig, ReadEvent};
+use std::{path::PathBuf, time::Duration};
 use tokio::time::Instant;
 
 #[derive(Parser)]
-#[command(about = "Phase 1: raw SSH PTY diagnostic (not a prompt-aware command engine)")]
+#[command(version, about = "Raw SSH PTY diagnostic (not a prompt-aware command engine)")]
 struct Args {
     #[arg(long)]
     host: String,
@@ -16,6 +16,12 @@ struct Args {
     /// Verified host key fingerprint; repeat for each trusted key.
     #[arg(long, required = true)]
     fingerprint: Vec<String>,
+    /// SSH private key file. Omit to use password authentication.
+    #[arg(long, value_name = "FILE")]
+    key: Option<PathBuf>,
+    /// Prompt securely for the private key passphrase (not the SSH password).
+    #[arg(long, requires = "key")]
+    key_passphrase: bool,
     #[arg(long)]
     command: Option<String>,
     #[arg(long, default_value_t = 30)]
@@ -79,12 +85,22 @@ async fn main() -> Result<()> {
     let limit = Duration::from_secs(args.timeout);
     let idle = Duration::from_millis(args.idle_ms);
     ensure!(idle < limit, "idle timeout must be shorter than overall timeout");
-    let password = rpassword::prompt_password("SSH password: ")?;
-    let mut cli = CliTransport::connect(ConnectConfig {
+    let auth = match args.key {
+        Some(path) => AuthMethod::PrivateKey {
+            path,
+            passphrase: if args.key_passphrase {
+                Some(rpassword::prompt_password("SSH key passphrase: ")?)
+            } else {
+                None
+            },
+        },
+        None => AuthMethod::Password(rpassword::prompt_password("SSH password: ")?),
+    };
+    let mut cli = CliTransport::connect_with_auth(ConnectConfig {
         host: args.host, port: args.port, username: args.username,
         host_fingerprints: args.fingerprint, connect_timeout: limit,
         terminal: args.terminal, columns: args.columns, rows: args.rows,
-    }, password).await?;
+    }, auth).await?;
     eprintln!("SSH authenticated; PTY and shell accepted.");
 
     let run: Result<()> = async {
@@ -108,7 +124,37 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::visible;
+    use super::{Args, visible};
+    use clap::Parser;
+
+    const BASE: &[&str] = &["router-connect", "--host", "localhost",
+        "--username", "tester", "--fingerprint", "SHA256:fixture"];
+
+    #[test]
+    fn password_is_default() {
+        let args = Args::try_parse_from(BASE.iter().copied()).unwrap();
+        assert!(args.key.is_none());
+        assert!(!args.key_passphrase);
+    }
+
+    #[test]
+    fn key_with_optional_passphrase_prompt() {
+        for prompt in [false, true] {
+            let mut argv = BASE.to_vec();
+            argv.extend(["--key", "/tmp/test-key"]);
+            if prompt { argv.push("--key-passphrase"); }
+            let args = Args::try_parse_from(argv).unwrap();
+            assert_eq!(args.key.unwrap(), std::path::PathBuf::from("/tmp/test-key"));
+            assert_eq!(args.key_passphrase, prompt);
+        }
+    }
+
+    #[test]
+    fn passphrase_prompt_requires_key() {
+        let mut argv = BASE.to_vec();
+        argv.push("--key-passphrase");
+        assert!(Args::try_parse_from(argv).is_err());
+    }
 
     #[test]
     fn escapes_terminal_control_sequences() {

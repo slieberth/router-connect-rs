@@ -1,3 +1,7 @@
 /target/
 .env
 *.log
+/allure-results/
+/allure-report/
+/node_modules/
+/allure-results.old.*/

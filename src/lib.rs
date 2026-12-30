@@ -1,2 +1,2 @@
 pub mod transport;
-pub use transport::{CliTransport, ConnectConfig, ReadEvent};
+pub use transport::{AuthMethod, CliTransport, ConnectConfig, ReadEvent};
