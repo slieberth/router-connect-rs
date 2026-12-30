@@ -1,6 +1,7 @@
 # Public API and release contract
 
-Candidate freeze for 1.0.0. The crate is private and is not published to crates.io.
+The 1.0.0 public API contract establishes the initial stable interface. The
+crate is private and is not published to crates.io.
 The supported workflow is an application importing the library from Git or a
 local checkout, and the diagnostic CLI. No implicit network operations occur
 while constructing options or plans.
@@ -22,8 +23,9 @@ items are subject to SemVer; public enum variants, fields, trait requirements,
 method signatures and established CLI flags must not be changed incompatibly
 in a minor release. New optional features and new functionality can be
 introduced without changing existing defaults. Internal implementation may
-change without breaking those contracts. This document proposes the freeze;
-it does not assert that every downstream integration has already been tested.
+change without breaking those contracts. The interface is frozen for the 1.x
+compatibility line; this does not assert that every downstream integration
+has already been tested.
 
 ## Error and state semantics
 

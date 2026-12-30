@@ -1,4 +1,4 @@
-# router-connect-rs — v0.12.0 (release candidate)
+# router-connect-rs — v1.0.0
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -9,6 +9,94 @@ discovery, echo verification/removal and prompt, timing or hybrid completion.
 The CLI defaults to bounded idle-based raw capture. Prompt-aware command
 execution and vendor preparation are explicitly opt-in. Command completion
 describes stream framing, not device CLI success or a remote exit status.
+
+## Motivation and inspiration
+
+**router-connect-rs** was developed to support Behavior-Driven Development
+(BDD) and automated integration testing of Zebra-RS in a network automation
+and test-execution environment. Zebra-RS is the primary reference platform
+for real-device integration testing, alongside Ubuntu/OpenSSH.
+
+The design is inspired by established network CLI automation libraries,
+particularly Netmiko and Gnetcli, including their approaches to prompt
+detection, command echo removal, timing/idle-based completion, vendor-specific
+behavior and session management. The project is an independent Rust
+implementation, not a port or fork of those libraries.
+
+The objective is a reusable, asynchronous multi-vendor CLI automation
+library, with an embedded SSH fixture enabling repeatable BDD tests without
+external routers.
+
+## Quick start
+
+Build from the private repository with its tracked lockfile:
+
+```bash
+cargo build --locked --release --bin router-connect
+./target/release/router-connect --version
+```
+
+For the authorized local Linux lab, use a verified host fingerprint and the
+existing lab key:
+
+```bash
+FINGERPRINT=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | awk '{print $2}')
+
+./target/release/router-connect \
+  --host 127.0.0.1 --username tester \
+  --fingerprint "$FINGERPRINT" --key "$HOME/.ssh/bdd_lab_ed25519" \
+  --execute linux --completion hybrid --command "whoami"
+```
+
+Omit `--key` to request the SSH password interactively. On other devices,
+obtain the fingerprint independently from a trusted source; the local
+host-key command above applies only to the local SSH server.
+
+To consume the library from another Rust project after the stable tag has
+been published (GitHub access to the private repository is required):
+
+```toml
+[dependencies]
+router-connect-rs = { git = "https://github.com/slieberth/router-connect-rs", tag = "v1.0.0" }
+```
+
+## Architecture
+
+```mermaid
+flowchart TD
+    APP["Automation / BDD / Rust consumer"] --> REG["Persistent SessionRegistry"]
+    APP --> BATCH["Concurrent SessionManager"]
+    APP --> CLI["Diagnostic CLI"]
+    REG --> V["VendorSession / Context Stack"]
+    BATCH --> V
+    CLI -- "prompt-aware" --> V
+    CLI -- "raw diagnostic" --> SSH
+    V --> E["Command Engine: Echo / Prompt / Timing / Pager / Dialog"]
+    E --> T["Incremental Terminal Parser"]
+    E --> SSH["CliTransport: russh + Tokio"]
+    SSH --> TARGET["Linux / Zebra-RS / Other CLI"]
+    SSH -. "offline regression" .-> MOCK["Embedded Rust SSH fixture"]
+```
+
+## Release documentation
+
+- [Initial stable release notes](docs/releases/v1.0.0.md)
+- [Public API and security contract](docs/api-contract.md)
+- [Release and qualification checklist](docs/release-checklist.md)
+- [BDD test guide](tests/README.md)
+- [Zebra-RS SSH integration lab](docs/zebra-rs-lab.md)
+
+**Validation baseline:** v0.12.0 passed the locked release gate on the
+Ubuntu ARM64 lab using rustc and Cargo 1.101.0: 100 offline BDD scenarios,
+539 BDD steps, all native tests, one doctest, API documentation and an
+optimized CLI build. This is the evidence from the validated predecessor;
+the same gate and live regression must pass on the final 1.0.0 commit.
+The library remains private (`publish = false`); no automatic deployment
+or public package publication is configured.
+
+The detailed sections below document the development milestones and
+retain historical examples and evidence. Use the 1.0 API contract for
+current scope and guarantees.
 
 ### Release status
 
@@ -29,7 +117,8 @@ describes stream framing, not device CLI success or a remote exit status.
 | 0.9.0 | Bounded concurrent device sessions and structured results (validated) |
 | 0.10.0 | Named persistent sessions, exclusive reuse and explicit reconnect (validated) |
 | 0.11.0 | Ordered interactive CLI dialogs and sensitive response handling (validated) |
-| 0.12.0 | Release hardening, API contract and CI gate (pending validation) |
+| 0.12.0 | Release hardening, API contract and CI gate (validated on ARM64) |
+| 1.0.0 | Initial stable API and documented release qualification |
 
 The default regression suite requires no external router. Manual interoperability
 has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
@@ -68,7 +157,7 @@ Replace the example fingerprint below with the verified value. If the server
 negotiates a different key, verify and supply that key's fingerprint as well
 using another --fingerprint. Never trust a scan of an unverified network
 connection alone. Host certificates, SSH agent, password+MFA and keyboard-interactive
-authentication are not supported in v0.9.0.
+authentication are not supported in 1.0. In-band CLI dialogs are separate from SSH keyboard-interactive authentication.
 
 ## Test 1 — Linux
 
@@ -117,20 +206,20 @@ Validation for this change (on the lab VM):
 - Retest the original password authentication path.
 - If an encrypted key is available, test the passphrase prompt.
 
-## Roadmap
+## Roadmap after 1.0
 
-Nested interactive authentication, ProxyJump, SSH agent
-authentication, structured responses and YAML integration remain candidates for
-subsequent work.
+Native direct-tcpip ProxyJump, SSH agent/keyboard-interactive authentication,
+additional live vendor verification, Python bindings and YAML integration
+remain candidates for subsequent work. In-band CLI dialogs, jump contexts,
+structured Rust results and persistent sessions are already implemented.
 
 ## Release verification
 
 Run on the release checkout before committing or tagging:
 
 ```bash
-cargo check --all-targets
-cargo test
-cargo build
+cargo check --all-targets  # refresh Cargo.lock after a version change
+bash scripts/release-check.sh
 ```
 
 Manual lab evidence collected during development:
@@ -1024,17 +1113,17 @@ cargo test
 Six scenarios RC-120–125 cover same-session serialization and distinct
 session overlap, idle/capacity rules, timeout/reconnect, unsolicited data,
 persistent nested and mode contexts, pager and framed rejection.
-Compilation and execution of this patch are pending on the lab VM.
+The six native persistent-session tests and the matching Cucumber scenarios passed in the v0.10.0 lab qualification.
 
-### Proposed 1.0 roadmap
+### Completed development milestones leading to 1.0
 
 - 0.10.0: persistent named sessions and controlled reuse
-- 0.11.0: explicit interactive authentication and dialog handling
+- 0.11.0: explicit in-band interactive authentication and dialog handling
 - 0.12.0: API stabilization, integration regression and release hardening
-- 1.0.0: stable public API after acceptance criteria are met
+- 1.0.0: initial stable public API, with final qualification required
 
 Additional vendors, native ProxyJump and Python bindings are follow-up
-features, not prerequisites for this proposed core release.
+features, not prerequisites for this core release.
 
 
 ## Explicit interactive dialogs (0.11.0)
@@ -1107,7 +1196,7 @@ RC_LAB_LINUX_FP already used for concurrent and persistent examples.
 
 ## Release hardening (0.12.0)
 
-The release candidate adds centralized connection validation, canonical
+Version 0.12.0 introduced centralized connection validation, canonical
 OpenSSH SHA256 fingerprint checks, checked deadlines, a bounded SSH startup
 queue, and fail-closed regression scenarios. Prompt identities are canonical
 when built directly or learned by discovery. Invalid reconnect settings are

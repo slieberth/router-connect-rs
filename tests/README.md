@@ -377,7 +377,7 @@ runs a harmless Bash read sequence on the Linux lab.
 
 `cargo test --test release_contract -- --nocapture` and
 `cargo test --test cucumber -- --tags @release` exercise RC-150–156.
-The complete offline suite now targets 100 scenarios. The same tests check
+The complete offline suite passed 100 scenarios and 539 steps on the v0.12.0 ARM64 qualification run. The same tests check
 local configuration validation before I/O, deadline overflow, early shell
 data, capture overflow, strict CLI error status, canonical prompt identity,
 and validation before destructive reconnect. A transport unit test bounds
@@ -386,3 +386,13 @@ startup bytes and event count. Rustdoc checks the public construction API.
 `bash scripts/release-check.sh` isolates the offline run. Set
 `RC_BDD_ALLURE_DIR` to an empty directory for a separate report and
 `RC_BDD_NO_TRANSCRIPTS=1` to omit CLI attachments from any BDD invocation.
+
+
+## Initial stable release (1.0.0)
+
+The version transition intentionally changes no command-engine or vendor-driver
+behavior. Run the full locked release gate on the final commit and independently
+rerun the opt-in Linux/Zebra-RS/jump-host lab scenarios. The validated 0.12.0
+predecessor also passed all native tests, the doctest, rustdoc generation and
+the optimized build. See [release notes](../docs/releases/v1.0.0.md) and
+[release checklist](../docs/release-checklist.md).
