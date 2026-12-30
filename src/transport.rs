@@ -1,0 +1,140 @@
+use anyhow::{Context, Result, bail, ensure};
+use russh::{Channel, ChannelMsg, Disconnect, client};
+use russh::keys::{HashAlg, PublicKeyOrCertificate};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
+use tokio::time::{Instant, timeout, timeout_at};
+
+pub struct ConnectConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub host_fingerprints: Vec<String>,
+    pub connect_timeout: Duration,
+    pub terminal: String,
+    pub columns: u32,
+    pub rows: u32,
+}
+
+struct HostVerifier {
+    fingerprints: Vec<String>,
+}
+
+impl client::Handler for HostVerifier {
+    type Error = russh::Error;
+
+    async fn check_server_key(
+        &mut self,
+        presented: &PublicKeyOrCertificate,
+    ) -> std::result::Result<bool, Self::Error> {
+        // Phase 1 supports pinned plain host keys, not SSH host certificates.
+        if presented.certificate().is_some() {
+            return Ok(false);
+        }
+        let fingerprint = presented.public_key().fingerprint(HashAlg::Sha256).to_string();
+        Ok(self.fingerprints.iter().any(|expected| expected == &fingerprint))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReadEvent {
+    Data(Vec<u8>),
+    ExtendedData { stream: u32, data: Vec<u8> },
+    Timeout,
+    Closed,
+}
+
+pub struct CliTransport {
+    session: client::Handle<HostVerifier>,
+    channel: Channel<client::Msg>,
+    pending: VecDeque<ReadEvent>,
+    closed: bool,
+}
+
+impl CliTransport {
+    pub async fn connect(config: ConnectConfig, password: String) -> Result<Self> {
+        ensure!(!config.host_fingerprints.is_empty(), "at least one verified host fingerprint is required");
+        ensure!(config.host_fingerprints.iter().all(|fp| fp.starts_with("SHA256:")),
+                "fingerprints must use OpenSSH SHA256 format");
+        let deadline = Instant::now() + config.connect_timeout;
+        let verifier = HostVerifier { fingerprints: config.host_fingerprints };
+        let mut session = timeout_at(deadline, client::connect(
+            Arc::new(client::Config::default()),
+            (config.host.as_str(), config.port),
+            verifier,
+        )).await.context("SSH connect timeout")?.context("SSH connect or host-key verification failed")?;
+
+        let result = timeout_at(deadline, session.authenticate_password(config.username, password))
+            .await.context("authentication timeout")??;
+        ensure!(result.success(), "password authentication rejected or additional authentication required");
+
+        let channel = timeout_at(deadline, session.channel_open_session())
+            .await.context("channel open timeout")??;
+        let mut transport = Self {
+            session, channel, pending: VecDeque::new(), closed: false,
+        };
+        timeout_at(deadline, transport.channel.request_pty(
+            true, &config.terminal, config.columns, config.rows, 0, 0, &[],
+        )).await.context("PTY request timeout")??;
+        transport.await_request_reply(deadline, "PTY").await?;
+        timeout_at(deadline, transport.channel.request_shell(true))
+            .await.context("shell request timeout")??;
+        transport.await_request_reply(deadline, "shell").await?;
+        Ok(transport)
+    }
+
+    async fn await_request_reply(&mut self, deadline: Instant, request: &str) -> Result<()> {
+        loop {
+            let msg = timeout_at(deadline, self.channel.wait()).await
+                .with_context(|| format!("{request} reply timeout"))?;
+            match msg {
+                Some(ChannelMsg::Success) => return Ok(()),
+                Some(ChannelMsg::Failure) => bail!("{request} denied by SSH server"),
+                Some(ChannelMsg::Data { data }) => self.pending.push_back(ReadEvent::Data(data.to_vec())),
+                Some(ChannelMsg::ExtendedData { ext, data }) => self.pending.push_back(
+                    ReadEvent::ExtendedData { stream: ext, data: data.to_vec() }),
+                Some(ChannelMsg::Eof | ChannelMsg::Close) | None => bail!("channel closed during {request}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Sends bytes unchanged. No newline, echo handling, prompt matching or retry.
+    pub async fn write(&self, data: &[u8], limit: Duration) -> Result<()> {
+        ensure!(!self.closed, "channel already closed");
+        timeout(limit, self.channel.data(data)).await.context("write timeout")??;
+        Ok(())
+    }
+
+    /// Read one SSH data event, preserving bytes and extended-data stream number.
+    /// Control messages do not reset the deadline.
+    pub async fn read(&mut self, limit: Duration) -> Result<ReadEvent> {
+        if let Some(event) = self.pending.pop_front() {
+            return Ok(event);
+        }
+        if self.closed {
+            return Ok(ReadEvent::Closed);
+        }
+        let deadline = Instant::now() + limit;
+        loop {
+            match timeout_at(deadline, self.channel.wait()).await {
+                Err(_) => return Ok(ReadEvent::Timeout),
+                Ok(Some(ChannelMsg::Data { data })) if !data.is_empty() =>
+                    return Ok(ReadEvent::Data(data.to_vec())),
+                Ok(Some(ChannelMsg::ExtendedData { ext, data })) if !data.is_empty() =>
+                    return Ok(ReadEvent::ExtendedData { stream: ext, data: data.to_vec() }),
+                Ok(Some(ChannelMsg::Eof | ChannelMsg::Close) | None) => {
+                    self.closed = true;
+                    return Ok(ReadEvent::Closed);
+                }
+                Ok(_) => {}
+            }
+        }
+    }
+
+    pub async fn disconnect(self, limit: Duration) -> Result<()> {
+        timeout(limit, self.session.disconnect(
+            Disconnect::ByApplication, "client disconnect", "en",
+        )).await.context("disconnect timeout")??;
+        Ok(())
+    }
+}
