@@ -20,7 +20,6 @@ jobs:
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
-      RC_BDD_ALLURE_DIR: ${{ runner.temp }}/router-connect-allure
       RC_BDD_NO_TRANSCRIPTS: '1'
     steps:
       - uses: actions/checkout@v4
@@ -33,6 +32,8 @@ jobs:
           rustup update stable --no-self-update
           rustup override set stable
       - name: Offline release gate
+        env:
+          RC_BDD_ALLURE_DIR: ${{ runner.temp }}/router-connect-allure
         run: bash scripts/release-check.sh
       - name: Offline Allure results
         if: always()
