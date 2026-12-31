@@ -1,4 +1,4 @@
-# router-connect-rs — v1.0.0
+# router-connect-rs — v1.0.1
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -1227,3 +1227,9 @@ requests on Ubuntu x86_64. The local ARM64 live lab remains a separate release
 requirement. This is CI configuration, not a claim that the hosted run has
 already succeeded. The crate is explicitly private (publish = false).
 No automatic publication or deployment is configured.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
+The v1.0.1 release adds explicit license metadata and the version update;
+no SSH behavior, public API, or dependency version changes are included.
