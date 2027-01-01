@@ -213,6 +213,51 @@ additional live vendor verification, Python bindings and YAML integration
 remain candidates for subsequent work. In-band CLI dialogs, jump contexts,
 structured Rust results and persistent sessions are already implemented.
 
+## Cisco IOS XE / CML IOL live qualification
+
+The existing `ios` driver was exercised on Cisco IOL in Cisco Modeling Labs
+2.11, running IOS XE 26.02.1. Maintainer-reported observations on Ubuntu
+24.04.5 x86_64 (2027-01-01, v1.0.1 before the command-error fix):
+
+| Command | Observed outcome | Command time |
+| --- | --- | ---: |
+| `show version` | IOS XE 26.02.1, verified echo, PromptAndIdle, Ready | 330 ms |
+| `show ip interface brief` | Complete four-interface table, verified echo, PromptAndIdle, Ready | 351 ms |
+| `show invalid-command` | IOS rejection correctly framed, but strict CLI returned exit 0 | 342 ms |
+
+Both preparation commands (`terminal length 0` and `terminal width 200`)
+were accepted, with the confirmed privileged prompt `R1#`. Actual terminal
+settings read-back has not yet been verified. This is a limited
+interoperability check, not qualification of all Cisco devices or commands.
+
+To reproduce, use an authorized Cisco lab target with a reachable management
+IP, a privileged SSH account, and an independently verified host fingerprint.
+The CLI prompts for the password; no credentials belong in source control.
+
+```bash
+read -rp "IOL management IP: " IOL_IP
+read -rp "Verified SHA256 host fingerprint: " FINGERPRINT
+cargo build --locked --release --bin router-connect
+
+./target/release/router-connect \
+  --host "$IOL_IP" --username tester --fingerprint "$FINGERPRINT" \
+  --execute ios --prepare --completion hybrid \
+  --strict-device-errors --command "show version"
+
+./target/release/router-connect \
+  --host "$IOL_IP" --username tester --fingerprint "$FINGERPRINT" \
+  --execute ios --prepare --completion hybrid \
+  --strict-device-errors --command "show invalid-command"
+echo "Exit code: $?"
+```
+
+With the IOS command-error fix, the second command is expected to report
+`Device CLI error: % Invalid input detected at '^' marker.` and a nonzero exit
+status, even though its framing remains successful. Live requalification
+of the fix is pending. Recognition is conservative and based on known IOS
+diagnostic lines, not a remote POSIX exit status or universal success check.
+No automatic privilege or configuration-mode transitions are claimed.
+
 ## Release verification
 
 Run on the release checkout before committing or tagging:
