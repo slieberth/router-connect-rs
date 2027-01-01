@@ -1,4 +1,4 @@
-# router-connect-rs — v1.0.1
+# router-connect-rs — v1.1.0 (release candidate)
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -80,6 +80,7 @@ flowchart TD
 
 ## Release documentation
 
+- [v1.1.0 Cisco IOS XE qualification and error detection](docs/releases/v1.1.0.md)
 - [Initial stable release notes](docs/releases/v1.0.0.md)
 - [Public API and security contract](docs/api-contract.md)
 - [Release and qualification checklist](docs/release-checklist.md)
@@ -119,6 +120,7 @@ current scope and guarantees.
 | 0.11.0 | Ordered interactive CLI dialogs and sensitive response handling (validated) |
 | 0.12.0 | Release hardening, API contract and CI gate (validated on ARM64) |
 | 1.0.0 | Initial stable API and documented release qualification |
+| 1.1.0 | Cisco IOL IOS XE 26.02.1 live qualification and strict CLI rejection detection (candidate) |
 
 The default regression suite requires no external router. Manual interoperability
 has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
@@ -251,13 +253,19 @@ cargo build --locked --release --bin router-connect
 echo "Exit code: $?"
 ```
 
-With the IOS command-error fix, the second command is expected to report
-`Device CLI error: % Invalid input detected at '^' marker.` and a nonzero exit
-status, even though its framing remains successful. The maintainer's live retest on CML IOL IOS XE 26.02.1 passed on 2027-01-01:
-349 ms, verified echo, PromptAndIdle, Ready, explicit device CLI error, and
-exit code 1 with `--strict-device-errors`. Full regression and positive-command
-retests after the fix remain separate release checks. Recognition is conservative and based on known IOS
-diagnostic lines, not a remote POSIX exit status or universal success check.
+The maintainer's live retests with the command-error fix passed on
+2027-01-01 on the same Cisco IOL target:
+
+| Command (strict mode) | Outcome | Command time |
+| --- | --- | ---: |
+| `show invalid-command` | Explicit device CLI error, exit 1; PromptAndIdle, verified echo, Ready | 349 ms |
+| `show version` | Full output, IOS XE 26.02.1, exit 0; PromptAndIdle, verified echo, Ready | 331 ms |
+
+The maintainer also reported a successful offline release gate on the fixed
+v1.0.1 build before the 1.1.0 metadata bump. Locked checks must be repeated
+on the final 1.1.0 candidate. Recognition is conservative and based on
+known IOS diagnostic lines, not a remote POSIX exit status or universal
+success check.
 No automatic privilege or configuration-mode transitions are claimed.
 
 ## Release verification
