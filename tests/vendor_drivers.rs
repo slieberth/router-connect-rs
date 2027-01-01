@@ -87,3 +87,39 @@ K  *> default
 :").is_none());
     assert!(GenericNetworkDriver.command_error("% No such command: show invalid-command").is_none());
 }
+
+#[test]
+fn ios_command_errors_recognize_cml_iol_diagnostics() {
+    // Observed on Cisco IOL IOS XE 26.02.1 via an authenticated PTY.
+    let payload = "          ^\n% Invalid input detected at '^' marker.\n\n";
+    assert_eq!(IosDriver.command_error(payload).as_deref(),
+        Some("% Invalid input detected at '^' marker."));
+    // Additional canonical diagnostic patterns (synthetic regression inputs).
+    for diagnostic in [
+        "% Incomplete command.",
+        "% Ambiguous command: \"show i\"",
+        "% Unrecognized command",
+        "% Unknown command",
+        "% Authorization failed.",
+        "% Access denied",
+        "% Permission denied",
+        "  % INVALID INPUT DETECTED at '^' marker.\r\n",
+    ] {
+        assert!(IosDriver.command_error(diagnostic).is_some(), "{diagnostic}");
+    }
+}
+
+#[test]
+fn ios_command_error_recognition_does_not_confuse_normal_output_with_rejection() {
+    for output in [
+        "Cisco IOS Software [IOSXE], Linux Software (X86_64BI_LINUX-ADVENTERPRISEK9-M), Version 26.02.1, RELEASE SOFTWARE (fc3)",
+        "Interface    IP-Address    OK? Method Status Protocol\nEthernet0/0  192.0.2.10 YES DHCP up up",
+        "  0 input errors, 0 CRC",
+        "  error: zero packet drops",
+        "%SYS-5-CONFIG_I: Configured from console",
+        "description % Invalid input detected",
+        "          ^\n",
+    ] {
+        assert!(IosDriver.command_error(output).is_none(), "{output}");
+    }
+}

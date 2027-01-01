@@ -1,4 +1,4 @@
-# router-connect-rs — v1.0.1
+# router-connect-rs — v1.1.0 (release candidate)
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -80,6 +80,7 @@ flowchart TD
 
 ## Release documentation
 
+- [v1.1.0 Cisco IOS XE qualification and error detection](docs/releases/v1.1.0.md)
 - [Initial stable release notes](docs/releases/v1.0.0.md)
 - [Public API and security contract](docs/api-contract.md)
 - [Release and qualification checklist](docs/release-checklist.md)
@@ -119,6 +120,7 @@ current scope and guarantees.
 | 0.11.0 | Ordered interactive CLI dialogs and sensitive response handling (validated) |
 | 0.12.0 | Release hardening, API contract and CI gate (validated on ARM64) |
 | 1.0.0 | Initial stable API and documented release qualification |
+| 1.1.0 | Cisco IOL IOS XE 26.02.1 live qualification and strict CLI rejection detection (candidate) |
 
 The default regression suite requires no external router. Manual interoperability
 has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
@@ -212,6 +214,59 @@ Native direct-tcpip ProxyJump, SSH agent/keyboard-interactive authentication,
 additional live vendor verification, Python bindings and YAML integration
 remain candidates for subsequent work. In-band CLI dialogs, jump contexts,
 structured Rust results and persistent sessions are already implemented.
+
+## Cisco IOS XE / CML IOL live qualification
+
+The existing `ios` driver was exercised on Cisco IOL in Cisco Modeling Labs
+2.11, running IOS XE 26.02.1. Maintainer-reported observations on Ubuntu
+24.04.5 x86_64 (2027-01-01, v1.0.1 before the command-error fix):
+
+| Command | Observed outcome | Command time |
+| --- | --- | ---: |
+| `show version` | IOS XE 26.02.1, verified echo, PromptAndIdle, Ready | 330 ms |
+| `show ip interface brief` | Complete four-interface table, verified echo, PromptAndIdle, Ready | 351 ms |
+| `show invalid-command` | IOS rejection correctly framed, but strict CLI returned exit 0 | 342 ms |
+
+Both preparation commands (`terminal length 0` and `terminal width 200`)
+were accepted, with the confirmed privileged prompt `R1#`. Actual terminal
+settings read-back has not yet been verified. This is a limited
+interoperability check, not qualification of all Cisco devices or commands.
+
+To reproduce, use an authorized Cisco lab target with a reachable management
+IP, a privileged SSH account, and an independently verified host fingerprint.
+The CLI prompts for the password; no credentials belong in source control.
+
+```bash
+read -rp "IOL management IP: " IOL_IP
+read -rp "Verified SHA256 host fingerprint: " FINGERPRINT
+cargo build --locked --release --bin router-connect
+
+./target/release/router-connect \
+  --host "$IOL_IP" --username tester --fingerprint "$FINGERPRINT" \
+  --execute ios --prepare --completion hybrid \
+  --strict-device-errors --command "show version"
+
+./target/release/router-connect \
+  --host "$IOL_IP" --username tester --fingerprint "$FINGERPRINT" \
+  --execute ios --prepare --completion hybrid \
+  --strict-device-errors --command "show invalid-command"
+echo "Exit code: $?"
+```
+
+The maintainer's live retests with the command-error fix passed on
+2027-01-01 on the same Cisco IOL target:
+
+| Command (strict mode) | Outcome | Command time |
+| --- | --- | ---: |
+| `show invalid-command` | Explicit device CLI error, exit 1; PromptAndIdle, verified echo, Ready | 349 ms |
+| `show version` | Full output, IOS XE 26.02.1, exit 0; PromptAndIdle, verified echo, Ready | 331 ms |
+
+The maintainer also reported a successful offline release gate on the fixed
+v1.0.1 build before the 1.1.0 metadata bump. Locked checks must be repeated
+on the final 1.1.0 candidate. Recognition is conservative and based on
+known IOS diagnostic lines, not a remote POSIX exit status or universal
+success check.
+No automatic privilege or configuration-mode transitions are claimed.
 
 ## Release verification
 
