@@ -253,8 +253,10 @@ echo "Exit code: $?"
 
 With the IOS command-error fix, the second command is expected to report
 `Device CLI error: % Invalid input detected at '^' marker.` and a nonzero exit
-status, even though its framing remains successful. Live requalification
-of the fix is pending. Recognition is conservative and based on known IOS
+status, even though its framing remains successful. The maintainer's live retest on CML IOL IOS XE 26.02.1 passed on 2027-01-01:
+349 ms, verified echo, PromptAndIdle, Ready, explicit device CLI error, and
+exit code 1 with `--strict-device-errors`. Full regression and positive-command
+retests after the fix remain separate release checks. Recognition is conservative and based on known IOS
 diagnostic lines, not a remote POSIX exit status or universal success check.
 No automatic privilege or configuration-mode transitions are claimed.
 
