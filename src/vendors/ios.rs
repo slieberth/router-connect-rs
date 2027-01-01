@@ -21,4 +21,18 @@ impl VendorDriver for IosDriver {
         Ok(steps)
     }
     fn preparation_error(&self, output: &str) -> Option<String> { network_error(output) }
+    // Application output can contain arbitrary data, so use narrower IOS
+    // diagnostic prefixes than the shared preparation-error classifier.
+    fn command_error(&self, output: &str) -> Option<String> {
+        known_error(output, &[
+            "% invalid input detected",
+            "% incomplete command",
+            "% ambiguous command",
+            "% unrecognized command",
+            "% unknown command",
+            "% authorization failed",
+            "% access denied",
+            "% permission denied",
+        ])
+    }
 }
