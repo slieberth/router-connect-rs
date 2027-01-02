@@ -1,4 +1,4 @@
-# router-connect-rs — v1.1.1
+# router-connect-rs — v1.2.0
 
 ## Live-Validated Platforms
 
@@ -21,6 +21,17 @@ discovery, echo verification/removal and prompt, timing or hybrid completion.
 The CLI defaults to bounded idle-based raw capture. Prompt-aware command
 execution and vendor preparation are explicitly opt-in. Command completion
 describes stream framing, not device CLI success or a remote exit status.
+
+## New in v1.2.0
+
+- Explicit SSH keyboard-interactive password authentication: `--keyboard-interactive`
+  or `CliTransport::connect_keyboard_interactive`.
+- Explicit EOS privileged EXEC entry: `--enable` or `VendorSession::enter_privileged`.
+- EOS global configuration-mode entry and exit, paging disable, and device
+  error detection are live-qualified on cEOS 4.35.0F.
+- Existing `AuthMethod` and `CliMode` enum variants and defaults are unchanged.
+- MFA, separate enable passwords and nested configuration modes remain outside
+  this qualification. Historical release sections below retain their original scope.
 
 ## Motivation and inspiration
 
@@ -92,6 +103,8 @@ flowchart TD
 
 ## Release documentation
 
+- [v1.2.0 Arista EOS and keyboard-interactive authentication](docs/releases/v1.2.0.md)
+
 - [v1.1.1 crates.io packaging](docs/releases/v1.1.1.md)
 - [v1.1.0 Cisco IOS XE qualification and error detection](docs/releases/v1.1.0.md)
 - [Initial stable release notes](docs/releases/v1.0.0.md)
@@ -135,6 +148,7 @@ current scope and guarantees.
 | 1.0.0 | Initial stable API and documented release qualification |
 | 1.1.0 | Cisco IOL IOS XE 26.02.1 live qualification and strict CLI rejection detection (candidate) |
 | 1.1.1 | crates.io package metadata; no functional changes |
+| 1.2.0 | Keyboard-interactive authentication, explicit privileged mode, Arista EOS live qualification |
 
 The default regression suite requires no external router. Manual interoperability
 has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
