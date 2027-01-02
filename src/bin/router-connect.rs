@@ -483,7 +483,10 @@ async fn main() -> Result<()> {
             let layout = if args.echo_with_prompt {
                 EchoLayout::BareOrPromptPrefix(discovery.confirmation.current_line())
             } else { EchoLayout::Bare };
-            let mut capture = EchoCapture::new(command, policy, layout)?;
+            let mut capture = EchoCapture::with_limits_and_match_policy(
+                command, policy, layout, Default::default(),
+                driver.vendor().echo_match_policy(),
+            )?;
             let deadline = Instant::now().checked_add(limit).ok_or_else(|| anyhow::anyhow!("command deadline overflow"))?;
             cli.write(format!("{command}\n").as_bytes(), limit).await?;
             let wait = capture.wait_for_echo(&mut cli,

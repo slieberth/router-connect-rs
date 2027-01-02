@@ -2,6 +2,7 @@
 //!
 //! Only the first COMPLETE normalized line in a fresh command capture can
 //! be an echo. Never search arbitrary payload lines or trim the command.
+//! Explicit match policies may accept a narrowly defined echo-only suffix.
 //! A matching line is evidence of echo, not proof of command completion.
 use crate::{CliTransport, ReadEvent, TerminalLimits, TerminalParser, TerminalError};
 use anyhow::{Context, Result, bail, ensure};
@@ -14,6 +15,23 @@ pub enum EchoPolicy {
     Required,
     Optional,
     Disabled,
+}
+
+/// How a complete normalized echo line is compared with the exact command.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EchoMatchPolicy {
+    #[default]
+    Exact,
+    /// Accept the exact command or exactly one additional ASCII space.
+    AllowSingleTrailingSpace,
+}
+
+impl EchoMatchPolicy {
+    fn matches(self, received: &str, expected: &str) -> bool {
+        received == expected
+            || (self == Self::AllowSingleTrailingSpace
+                && received.strip_prefix(expected) == Some(" "))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,6 +72,7 @@ pub struct EchoCapture {
     policy: EchoPolicy,
     status: EchoStatus,
     removed_bytes: usize,
+    match_policy: EchoMatchPolicy,
 }
 
 impl EchoCapture {
@@ -64,6 +83,19 @@ impl EchoCapture {
     }
 
     pub fn with_limits(command: &str, policy: EchoPolicy, layout: EchoLayout, limits: TerminalLimits) -> Result<Self> {
+        Self::with_limits_and_match_policy(
+            command, policy, layout, limits, EchoMatchPolicy::Exact,
+        )
+    }
+
+    /// Construct a capture with an explicit echo comparison policy.
+    pub fn with_limits_and_match_policy(
+        command: &str,
+        policy: EchoPolicy,
+        layout: EchoLayout,
+        limits: TerminalLimits,
+        match_policy: EchoMatchPolicy,
+    ) -> Result<Self> {
         // Keep capture semantics line-oriented; control characters (including
         // literal tabs, newline and CR) require an interactive API instead.
         ensure!(!command.trim().is_empty() && command.len() <= 4096
@@ -83,6 +115,7 @@ impl EchoCapture {
             prefixed, policy,
             status: if policy == EchoPolicy::Disabled { EchoStatus::Disabled } else { EchoStatus::Pending },
             removed_bytes: 0,
+            match_policy,
         })
     }
 
@@ -140,7 +173,10 @@ impl EchoCapture {
         // Completed lines are immutable. Never accept partially typed echoes,
         // substring matches or an identical command printed later by the device.
         if let Some((line, _)) = self.terminal.completed_text().split_once('\n') {
-            if line == self.command.as_str() || self.prefixed.as_deref() == Some(line) {
+            if self.match_policy.matches(line, &self.command)
+                || self.prefixed.as_deref()
+                    .is_some_and(|expected| self.match_policy.matches(line, expected))
+            {
                 self.removed_bytes = line.len() + 1;
                 self.status = EchoStatus::Verified;
             } else {

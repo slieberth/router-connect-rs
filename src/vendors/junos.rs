@@ -25,6 +25,10 @@ use anyhow::{Result, ensure};
 pub struct JunosDriver;
 
 impl VendorDriver for JunosDriver {
+    fn echo_match_policy(&self) -> crate::EchoMatchPolicy {
+        // Observed on authenticated vJunos-router 26.2R1.7 PTY: command + space + CRLF.
+        crate::EchoMatchPolicy::AllowSingleTrailingSpace
+    }
     fn name(&self) -> &'static str { "junos" }
     fn prompt_profile(&self) -> &dyn PromptProfile { &JunosPrompt }
     fn preparation_plan(&self, kind: PromptKind, options: PreparationOptions) -> Result<Vec<PreparationStep>> {

@@ -2,7 +2,7 @@
 //! No automatic privilege escalation, configuration changes or pager replies.
 use crate::{
     DialogPlan, DialogResult, DialogTransitionResult, CommandOptions, CommandResult, CommandSession, CompletionMode, CompletionReason,
-    CliTransport, DiscoveryOptions, EchoPolicy, Prompt, PromptKind, SessionState, PagerOptions, PagerProfile, CliMode, ModeTransitionPlan, ModeTransitionResult,
+    CliTransport, DiscoveryOptions, EchoPolicy, EchoMatchPolicy, Prompt, PromptKind, SessionState, PagerOptions, PagerProfile, CliMode, ModeTransitionPlan, ModeTransitionResult,
 };
 use super::{PromptProfile, context::{JumpPlan, MAX_CONTEXT_DEPTH}};
 use anyhow::{Result, ensure};
@@ -40,6 +40,10 @@ impl PreparationStep {
 pub trait VendorDriver: Send + Sync {
     fn name(&self) -> &'static str;
     fn prompt_profile(&self) -> &dyn PromptProfile;
+    /// Exact echo comparison is the default for all vendors.
+    fn echo_match_policy(&self) -> EchoMatchPolicy {
+        EchoMatchPolicy::Exact
+    }
     fn preparation_plan(&self, kind: PromptKind, options: PreparationOptions) -> Result<Vec<PreparationStep>>;
     /// Interpret known CLI error prefixes for the short preparation responses.
     /// No match is not proof of success; actual setting read-back is separate.
@@ -126,7 +130,8 @@ impl<'a> VendorSession<'a> {
         driver: &'a dyn VendorDriver,
         options: DiscoveryOptions,
     ) -> Result<Self> {
-        let session = CommandSession::discover(transport, driver.prompt_profile(), options).await?;
+        let mut session = CommandSession::discover(transport, driver.prompt_profile(), options).await?;
+        session.set_echo_match_policy(driver.echo_match_policy());
         Ok(Self { session, driver, preparation: PreparationState::NotRequested, parents: Vec::new() })
     }
 
@@ -178,6 +183,7 @@ impl<'a> VendorSession<'a> {
         if report.confirmed() {
             self.parents.push(parent);
             self.driver = plan.driver;
+            self.session.set_echo_match_policy(self.driver.echo_match_policy());
             self.preparation = PreparationState::NotRequested;
         }
         Ok(report)
@@ -196,6 +202,7 @@ impl<'a> VendorSession<'a> {
         if report.confirmed() {
             let parent = self.parents.pop().expect("checked nonempty context stack");
             self.driver = parent.driver;
+            self.session.set_echo_match_policy(self.driver.echo_match_policy());
             self.preparation = parent.preparation;
         }
         Ok(report)
@@ -282,7 +289,8 @@ impl<'a> VendorSession<'a> {
 impl VendorSession<'static> {
     pub(crate) async fn discover_owned(transport: CliTransport, driver: &'static dyn VendorDriver,
         options: DiscoveryOptions, cleanup: std::time::Duration) -> Result<Self> {
-        let session = CommandSession::discover_owned(transport, driver.prompt_profile(), options, cleanup).await?;
+        let mut session = CommandSession::discover_owned(transport, driver.prompt_profile(), options, cleanup).await?;
+        session.set_echo_match_policy(driver.echo_match_policy());
         Ok(Self { session, driver, preparation: PreparationState::NotRequested, parents: Vec::new() })
     }
 

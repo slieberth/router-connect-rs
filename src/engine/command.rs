@@ -4,7 +4,7 @@
 //! Completion describes stream framing, not the remote command's exit code.
 use crate::{
     CliTransport, ReadEvent, TerminalLimits, TerminalParser, EchoCapture, EchoLayout,
-    EchoPolicy, EchoStatus, Prompt, PromptTracker, DiscoveryOptions, ProbeNewline,
+    EchoPolicy, EchoMatchPolicy, EchoStatus, Prompt, PromptTracker, DiscoveryOptions, ProbeNewline,
     vendors::PromptProfile, PagerAction, PagerOptions, PagerProfile, PagerStats,
     ModeTransitionPlan, ModeTransitionResult, TransitionOutcome, validate_transition_options, prompt_candidate,
     DialogPlan, DialogResult,
@@ -177,6 +177,7 @@ pub struct CommandSession<'a> {
     prompt: Prompt,
     rendered_prompt: String,
     state: SessionState,
+    echo_match_policy: EchoMatchPolicy,
 }
 
 impl<'a> CommandSession<'a> {
@@ -194,7 +195,12 @@ impl<'a> CommandSession<'a> {
             prompt: discovery.prompt,
             rendered_prompt: discovery.confirmation.current_line(),
             state: SessionState::Ready,
+            echo_match_policy: EchoMatchPolicy::Exact,
         })
+    }
+
+    pub(crate) fn set_echo_match_policy(&mut self, policy: EchoMatchPolicy) {
+        self.echo_match_policy = policy;
     }
 
     pub fn prompt(&self) -> &Prompt { &self.prompt }
@@ -331,7 +337,9 @@ impl<'a> CommandSession<'a> {
         let layout = if options.accept_prompt_prefix {
             EchoLayout::BareOrPromptPrefix(self.rendered_prompt.clone())
         } else { EchoLayout::Bare };
-        let mut capture = EchoCapture::with_limits(command, options.echo_policy, layout, options.limits)?;
+        let mut capture = EchoCapture::with_limits_and_match_policy(
+            command, options.echo_policy, layout, options.limits, self.echo_match_policy,
+        )?;
         let started = Instant::now();
         let deadline = match transition {
             Some((_, deadline)) => deadline,
@@ -539,6 +547,7 @@ impl CommandSession<'static> {
             prompt: discovery.prompt,
             rendered_prompt: discovery.confirmation.current_line(),
             state: SessionState::Ready,
+            echo_match_policy: EchoMatchPolicy::Exact,
         })
     }
 

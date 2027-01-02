@@ -120,3 +120,75 @@ fn command_validation_and_terminal_limits() {
     c.push(b"whoami\r\n").unwrap();
     assert_eq!(c.push(b"x"), Err(TerminalError::RawLimitExceeded));
 }
+
+#[test]
+fn junos_single_trailing_space_is_verified() {
+    use router_connect_rs::EchoMatchPolicy;
+
+    let raw = b"show interfaces terse \r\nOK\r\nadmin@mx1> ";
+    for split in 0..=raw.len() {
+        let mut c = EchoCapture::with_limits_and_match_policy(
+            "show interfaces terse", EchoPolicy::Required, EchoLayout::Bare,
+            TerminalLimits::default(), EchoMatchPolicy::AllowSingleTrailingSpace,
+        ).unwrap();
+        c.push(&raw[..split]).unwrap();
+        c.push(&raw[split..]).unwrap();
+        assert_eq!(c.status(), EchoStatus::Verified);
+        assert_eq!(c.echo_line(), Some("show interfaces terse "));
+        assert_eq!(c.output(), "OK\nadmin@mx1> ");
+        assert_eq!(c.raw(), raw);
+    }
+}
+
+#[test]
+fn junos_echo_policy_remains_strict() {
+    use router_connect_rs::EchoMatchPolicy;
+    for raw in [
+        b"show version  \r\n".as_slice(),
+        b" show version\r\n",
+        b"show version extra\r\n",
+        b"show interfaces\r\n",
+        b"\r\nshow version \r\n",
+    ] {
+        let mut c = EchoCapture::with_limits_and_match_policy(
+            "show version", EchoPolicy::Required, EchoLayout::Bare,
+            TerminalLimits::default(), EchoMatchPolicy::AllowSingleTrailingSpace,
+        ).unwrap();
+        c.push(raw).unwrap();
+        assert_eq!(c.status(), EchoStatus::FirstLineMismatch);
+        assert!(!c.accepted());
+    }
+}
+
+#[test]
+fn junos_padding_preserves_exact_command_and_prompt_prefix() {
+    use router_connect_rs::EchoMatchPolicy;
+    for raw in [b"show version\r\n".as_slice(), b"show version \r\n",
+                b"admin@mx1> show version \r\n"] {
+        let mut c = EchoCapture::with_limits_and_match_policy(
+            "show version", EchoPolicy::Required,
+            EchoLayout::BareOrPromptPrefix("admin@mx1> ".into()),
+            TerminalLimits::default(), EchoMatchPolicy::AllowSingleTrailingSpace,
+        ).unwrap();
+        c.push(raw).unwrap();
+        assert_eq!(c.status(), EchoStatus::Verified);
+        assert_eq!(c.output(), "");
+    }
+    let mut c = EchoCapture::with_limits_and_match_policy(
+        "show version ", EchoPolicy::Required, EchoLayout::Bare,
+        TerminalLimits::default(), EchoMatchPolicy::AllowSingleTrailingSpace,
+    ).unwrap();
+    c.push(b"show version\r\n").unwrap();
+    assert_eq!(c.status(), EchoStatus::FirstLineMismatch);
+}
+
+#[test]
+fn junos_policy_is_vendor_specific() {
+    use router_connect_rs::{
+        EchoMatchPolicy, VendorDriver,
+        vendors::{junos::JunosDriver, eos::EosDriver, ios::IosDriver},
+    };
+    assert_eq!(JunosDriver.echo_match_policy(), EchoMatchPolicy::AllowSingleTrailingSpace);
+    assert_eq!(EosDriver.echo_match_policy(), EchoMatchPolicy::Exact);
+    assert_eq!(IosDriver.echo_match_policy(), EchoMatchPolicy::Exact);
+}
