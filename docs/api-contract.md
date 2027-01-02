@@ -1,9 +1,9 @@
 # Public API and release contract
 
 The 1.0.0 public API contract establishes the initial stable interface. The
-crate is private and is not published to crates.io.
-The supported workflow is an application importing the library from Git or a
-local checkout, and the diagnostic CLI. No implicit network operations occur
+crate is prepared for manual publication on crates.io.
+The supported workflow is an application importing the library from crates.io,
+Git or a local checkout, and the diagnostic CLI. No implicit network operations occur
 while constructing options or plans.
 
 ## Layers

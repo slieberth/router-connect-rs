@@ -1,4 +1,4 @@
-# router-connect-rs — v1.1.0 (release candidate)
+# router-connect-rs — v1.1.1
 
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
@@ -29,7 +29,7 @@ external routers.
 
 ## Quick start
 
-Build from the private repository with its tracked lockfile:
+Build from the repository with its tracked lockfile:
 
 ```bash
 cargo build --locked --release --bin router-connect
@@ -52,12 +52,12 @@ Omit `--key` to request the SSH password interactively. On other devices,
 obtain the fingerprint independently from a trusted source; the local
 host-key command above applies only to the local SSH server.
 
-To consume the library from another Rust project after the stable tag has
-been published (GitHub access to the private repository is required):
+To consume the library from another Rust project, use the crates.io release
+(`router-connect-rs = "1.1"`, available once published) or a tagged Git version:
 
 ```toml
 [dependencies]
-router-connect-rs = { git = "https://github.com/slieberth/router-connect-rs", tag = "v1.0.0" }
+router-connect-rs = { git = "https://github.com/slieberth/router-connect-rs", tag = "v1.1.0" }
 ```
 
 ## Architecture
@@ -80,6 +80,7 @@ flowchart TD
 
 ## Release documentation
 
+- [v1.1.1 crates.io packaging](docs/releases/v1.1.1.md)
 - [v1.1.0 Cisco IOS XE qualification and error detection](docs/releases/v1.1.0.md)
 - [Initial stable release notes](docs/releases/v1.0.0.md)
 - [Public API and security contract](docs/api-contract.md)
@@ -92,8 +93,8 @@ Ubuntu ARM64 lab using rustc and Cargo 1.101.0: 100 offline BDD scenarios,
 539 BDD steps, all native tests, one doctest, API documentation and an
 optimized CLI build. This is the evidence from the validated predecessor;
 the same gate and live regression must pass on the final 1.0.0 commit.
-The library remains private (`publish = false`); no automatic deployment
-or public package publication is configured.
+The crate is prepared for crates.io. Publication is a manual maintainer step;
+no automatic deployment or publication is configured.
 
 The detailed sections below document the development milestones and
 retain historical examples and evidence. Use the 1.0 API contract for
@@ -121,6 +122,7 @@ current scope and guarantees.
 | 0.12.0 | Release hardening, API contract and CI gate (validated on ARM64) |
 | 1.0.0 | Initial stable API and documented release qualification |
 | 1.1.0 | Cisco IOL IOS XE 26.02.1 live qualification and strict CLI rejection detection (candidate) |
+| 1.1.1 | crates.io package metadata; no functional changes |
 
 The default regression suite requires no external router. Manual interoperability
 has been demonstrated with Ubuntu/OpenSSH and Zebra-RS 26.12.4. The earlier
@@ -1280,7 +1282,7 @@ and command diagnostics may still contain information; inspect before sharing.
 GitHub Actions runs the same gate on main, feature branches, tags and pull
 requests on Ubuntu x86_64. The local ARM64 live lab remains a separate release
 requirement. This is CI configuration, not a claim that the hosted run has
-already succeeded. The crate is explicitly private (publish = false).
+already succeeded. Publication to crates.io is a manual maintainer step.
 No automatic publication or deployment is configured.
 
 ## License
