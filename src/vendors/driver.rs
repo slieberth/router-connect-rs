@@ -49,6 +49,11 @@ pub trait VendorDriver: Send + Sync {
     fn command_error(&self, _output: &str) -> Option<String> { None }
     fn pager_profile(&self) -> Option<&dyn PagerProfile> { None }
     fn supports_mode_transitions(&self) -> bool { false }
+    /// Privileged entry is opt-in and separate from the existing CliMode enum.
+    fn supports_privileged_mode(&self) -> bool { false }
+    fn privileged_mode_transition(&self, _current: &Prompt) -> Result<ModeTransitionPlan> {
+        anyhow::bail!("vendor has no verified privileged mode transition")
+    }
     fn mode_transition(&self, _current: &Prompt, _target: CliMode) -> Result<ModeTransitionPlan> {
         anyhow::bail!("vendor has no verified mode transitions")
     }
@@ -245,6 +250,13 @@ impl<'a> VendorSession<'a> {
     pub async fn transition_mode(&mut self, target: CliMode, options: CommandOptions) -> Result<ModeTransitionResult> {
         ensure!(self.preparation != PreparationState::Failed, "vendor preparation failed; reconnect before executing commands");
         let plan = self.driver.mode_transition(self.session.prompt(), target)?;
+        self.session.transition(plan, self.driver.prompt_profile(), options).await
+    }
+
+    /// Explicit noninteractive privileged-mode entry with exact prompt confirmation.
+    pub async fn enter_privileged(&mut self, options: CommandOptions) -> Result<ModeTransitionResult> {
+        ensure!(self.preparation != PreparationState::Failed, "vendor preparation failed; reconnect before executing commands");
+        let plan = self.driver.privileged_mode_transition(self.session.prompt())?;
         self.session.transition(plan, self.driver.prompt_profile(), options).await
     }
 
