@@ -56,6 +56,7 @@ fn checked_deadline(limit: Duration, operation: &str) -> Result<Instant> {
 /// Explicit authentication choice. Secrets are deliberately not Debug or Display.
 pub enum AuthMethod {
     Password(String),
+    KeyboardInteractive(String),
     PrivateKey {
         path: PathBuf,
         passphrase: Option<String>,
@@ -115,10 +116,18 @@ impl CliTransport {
             verifier,
         )).await.context("SSH connect timeout")?.context("SSH connect or host-key verification failed")?;
 
-        let result = match auth {
+        let authenticated = match auth {
             AuthMethod::Password(password) => {
                 timeout_at(deadline, session.authenticate_password(config.username, password))
-                    .await.context("password authentication timeout")??
+                    .await.context("password authentication timeout")??.success()
+            }
+            AuthMethod::KeyboardInteractive(password) => {
+                authenticate_keyboard_interactive(
+                    &mut session,
+                    config.username,
+                    &password,
+                    deadline,
+                ).await?
             }
             AuthMethod::PrivateKey { path, passphrase } => {
                 // Key parsing/decryption can block; keep it off the async executor.
@@ -136,10 +145,10 @@ impl CliTransport {
                     .or(Some(HashAlg::Sha256));
                 let key = PrivateKeyWithHashAlg::new(Arc::new(key), hash);
                 timeout_at(deadline, session.authenticate_publickey(config.username, key))
-                    .await.context("public key authentication timeout")??
+                    .await.context("public key authentication timeout")??.success()
             }
         };
-        ensure!(result.success(), "selected authentication rejected or additional authentication required");
+        ensure!(authenticated, "selected authentication rejected or additional authentication required");
 
         let channel = timeout_at(deadline, session.channel_open_session())
             .await.context("channel open timeout")??;
@@ -229,6 +238,100 @@ impl CliTransport {
     }
 }
 
+
+const MAX_AUTH_CHALLENGES: usize = 8;
+
+async fn authenticate_keyboard_interactive(
+    session: &mut client::Handle<HostVerifier>,
+    username: String,
+    password: &str,
+    deadline: Instant,
+) -> Result<bool> {
+    use client::KeyboardInteractiveAuthResponse;
+
+    let mut response = timeout_at(
+        deadline,
+        session.authenticate_keyboard_interactive_start(
+            username,
+            None::<String>,
+        ),
+    )
+    .await
+    .context("keyboard-interactive authentication timeout")??;
+
+    let mut password_sent = false;
+    let mut rounds = 0;
+
+    loop {
+        match response {
+            KeyboardInteractiveAuthResponse::Success => {
+                ensure!(
+                    password_sent,
+                    "no password challenge received"
+                );
+                return Ok(true);
+            }
+
+            KeyboardInteractiveAuthResponse::Failure { .. } => {
+                return Ok(false);
+            }
+
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                prompts, ..
+            } => {
+                ensure!(
+                    rounds < MAX_AUTH_CHALLENGES,
+                    "too many authentication challenges"
+                );
+
+                rounds += 1;
+
+                let answers = keyboard_interactive_answers(
+                    &prompts,
+                    password,
+                    &mut password_sent,
+                )?;
+
+                response = timeout_at(
+                    deadline,
+                    session.authenticate_keyboard_interactive_respond(
+                        answers
+                    ),
+                )
+                .await
+                .context("keyboard-interactive response timeout")??;
+            }
+        }
+    }
+}
+
+fn keyboard_interactive_answers(
+    prompts: &[client::Prompt],
+    password: &str,
+    password_sent: &mut bool,
+) -> Result<Vec<String>> {
+    if prompts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    ensure!(
+        prompts.len() == 1 && !*password_sent,
+        "unsupported keyboard-interactive challenge"
+    );
+
+    let prompt = &prompts[0];
+
+    ensure!(
+        !prompt.echo
+            && prompt.prompt.trim().eq_ignore_ascii_case("password:"),
+        "unsupported keyboard-interactive password prompt"
+    );
+
+    *password_sent = true;
+
+    Ok(vec![password.to_owned()])
+}
+
 fn event_bytes(event: &ReadEvent) -> usize {
     match event {
         ReadEvent::Data(data) | ReadEvent::ExtendedData { data, .. } => data.len(),
@@ -265,5 +368,74 @@ mod tests {
         assert!(queue_startup(&mut queue, &mut bytes, ReadEvent::Data(vec![1])).is_err());
         queue_startup(&mut queue, &mut bytes, ReadEvent::Data(vec![])).unwrap();
         assert_eq!(bytes, MAX_STARTUP_EVENTS);
+    }
+}
+
+#[cfg(test)]
+mod keyboard_interactive_tests {
+    use super::*;
+
+    fn prompt(text: &str, echo: bool) -> client::Prompt {
+        client::Prompt {
+            prompt: text.into(),
+            echo,
+        }
+    }
+
+    #[test]
+    fn accepts_password_and_empty_challenges() {
+        let mut sent = false;
+
+        assert!(
+            keyboard_interactive_answers(&[], "test", &mut sent)
+                .unwrap().is_empty()
+        );
+
+        assert_eq!(
+            keyboard_interactive_answers(
+                &[prompt("Password: ", false)],
+                "test",
+                &mut sent,
+            ).unwrap(),
+            vec!["test".to_owned()]
+        );
+
+        assert!(sent);
+
+        assert!(
+            keyboard_interactive_answers(&[], "test", &mut sent)
+                .unwrap().is_empty()
+        );
+    }
+
+    #[test]
+    fn rejects_repeated_password_challenge() {
+        let mut sent = true;
+
+        assert!(keyboard_interactive_answers(
+            &[prompt("Password:", false)],
+            "test",
+            &mut sent,
+        ).is_err());
+    }
+
+    #[test]
+    fn rejects_unsupported_challenges() {
+        for prompts in [
+            vec![prompt("OTP:", false)],
+            vec![prompt("Password:", true)],
+            vec![
+                prompt("Password:", false),
+                prompt("OTP:", false),
+            ],
+        ] {
+            let mut sent = false;
+
+            assert!(keyboard_interactive_answers(
+                &prompts, "test", &mut sent,
+            ).is_err());
+
+            assert!(!sent);
+        }
     }
 }
