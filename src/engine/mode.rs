@@ -4,7 +4,7 @@ use crate::{CommandOptions, CommandResult, CompletionMode, EchoPolicy, Prompt,
 use anyhow::{Result, ensure};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CliMode { Operational, Configuration }
+pub enum CliMode { Operational, Privileged, Configuration }
 
 /// Vendor-provided plan. The exact target prompt is a candidate, not yet
 /// confirmed. The command must be a known, noninteractive mode transition.

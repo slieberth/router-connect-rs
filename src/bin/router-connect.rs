@@ -79,6 +79,10 @@ struct Args {
     /// Prompt securely for the private key passphrase (not the SSH password).
     #[arg(long, requires = "key")]
     key_passphrase: bool,
+
+    /// Use SSH keyboard-interactive password authentication.
+    #[arg(long, conflicts_with_all = ["key", "key_passphrase"])]
+    keyboard_interactive: bool,
     #[arg(long)]
     command: Option<String>,
     /// Confirm an idle shell prompt using an explicit profile and blank-line probe.
@@ -120,6 +124,10 @@ struct Args {
     /// Explicitly return to operational mode after a safely framed command.
     #[arg(long, requires = "enter_config")]
     exit_config: bool,
+
+    /// Enter privileged EXEC mode before execution.
+    #[arg(long, requires = "execute")]
+    enable: bool,
     /// Opt in to the selected vendor's verified pager protocol (Zebra-RS vt100).
     #[arg(long, requires = "execute")]
     pager: bool,
@@ -303,7 +311,7 @@ async fn main() -> Result<()> {
             args.jump_return_command.as_deref().expect("clap requires jump return command"))?)
     } else { None };
     let active_driver = args.jump_vendor.or(args.execute);
-    if args.enter_config {
+    if args.enter_config || args.enable {
         ensure!(active_driver.is_some_and(|driver| driver.vendor().supports_mode_transitions()),
             "vendor has no verified mode transitions");
         validate_transition_options(command_options)?;
@@ -344,7 +352,14 @@ async fn main() -> Result<()> {
                 None
             },
         },
-        None => AuthMethod::Password(rpassword::prompt_password("SSH password: ")?),
+        None if args.keyboard_interactive => {
+            AuthMethod::KeyboardInteractive(
+                rpassword::prompt_password("SSH password: ")?
+            )
+        }
+        None => AuthMethod::Password(
+            rpassword::prompt_password("SSH password: ")?
+        ),
     };
     let mut cli = CliTransport::connect_with_auth(config, auth).await?;
     eprintln!("SSH authenticated; PTY and shell accepted.");
@@ -374,6 +389,20 @@ async fn main() -> Result<()> {
                 print_context_transition(&report, &session);
                 ensure!(report.confirmed(), "jump context not confirmed");
             }
+            if args.enable
+                && session.prompt().kind()
+                    != router_connect_rs::PromptKind::NetworkPrivileged
+            {
+                let report = session.transition_mode(
+                    CliMode::Privileged,
+                    command_options,
+                ).await?;
+
+                print_transition(&report);
+                ensure!(report.confirmed(),
+                    "enter privileged mode failed: {:?}", report.outcome);
+            }
+
             if let Some(settings) = preparation_options {
                 println!("Vendor: {}", session.vendor());
                 let report = session.prepare(settings, command_options).await?;
