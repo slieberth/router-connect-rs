@@ -9,6 +9,9 @@
 | Linux | Ubuntu · Linux Shell | — | Linux VM | ✅ Lab Validated |
 | Zebra-RS | Native Juniper-like CLI | 26.12.4 | Docker / Lab | ✅ Lab Validated |
 
+**A Netmiko-inspired alternative for Rust.** Built for asynchronous multi-vendor
+network CLI automation over SSH.
+
 Asynchronous multi-vendor network CLI automation library and diagnostic CLI
 written in Rust. It uses russh and Tokio to execute commands on authenticated
 interactive SSH PTY sessions. The transport preserves data and extended-data
