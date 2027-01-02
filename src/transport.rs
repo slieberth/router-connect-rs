@@ -56,11 +56,16 @@ fn checked_deadline(limit: Duration, operation: &str) -> Result<Instant> {
 /// Explicit authentication choice. Secrets are deliberately not Debug or Display.
 pub enum AuthMethod {
     Password(String),
-    KeyboardInteractive(String),
     PrivateKey {
         path: PathBuf,
         passphrase: Option<String>,
     },
+}
+
+// Internal selection retains the original public AuthMethod enum.
+enum ConnectionAuth {
+    Standard(AuthMethod),
+    KeyboardInteractive(String),
 }
 
 struct HostVerifier {
@@ -107,6 +112,16 @@ impl CliTransport {
 
     /// Connect using exactly the selected authentication method; no implicit fallback.
     pub async fn connect_with_auth(config: ConnectConfig, auth: AuthMethod) -> Result<Self> {
+        Self::connect_selected(config, ConnectionAuth::Standard(auth)).await
+    }
+
+    /// Explicit password-based SSH keyboard-interactive authentication.
+    /// No password-method fallback, repeated secret, or MFA response.
+    pub async fn connect_keyboard_interactive(config: ConnectConfig, password: String) -> Result<Self> {
+        Self::connect_selected(config, ConnectionAuth::KeyboardInteractive(password)).await
+    }
+
+    async fn connect_selected(config: ConnectConfig, auth: ConnectionAuth) -> Result<Self> {
         config.validate()?;
         let deadline = checked_deadline(config.connect_timeout, "connection")?;
         let verifier = HostVerifier { fingerprints: config.host_fingerprints };
@@ -117,11 +132,11 @@ impl CliTransport {
         )).await.context("SSH connect timeout")?.context("SSH connect or host-key verification failed")?;
 
         let authenticated = match auth {
-            AuthMethod::Password(password) => {
+            ConnectionAuth::Standard(AuthMethod::Password(password)) => {
                 timeout_at(deadline, session.authenticate_password(config.username, password))
                     .await.context("password authentication timeout")??.success()
             }
-            AuthMethod::KeyboardInteractive(password) => {
+            ConnectionAuth::KeyboardInteractive(password) => {
                 authenticate_keyboard_interactive(
                     &mut session,
                     config.username,
@@ -129,7 +144,7 @@ impl CliTransport {
                     deadline,
                 ).await?
             }
-            AuthMethod::PrivateKey { path, passphrase } => {
+            ConnectionAuth::Standard(AuthMethod::PrivateKey { path, passphrase }) => {
                 // Key parsing/decryption can block; keep it off the async executor.
                 let key = timeout_at(deadline, tokio::task::spawn_blocking(move || {
                     load_secret_key(&path, passphrase.as_deref())

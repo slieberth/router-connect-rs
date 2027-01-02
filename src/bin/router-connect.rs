@@ -311,9 +311,14 @@ async fn main() -> Result<()> {
             args.jump_return_command.as_deref().expect("clap requires jump return command"))?)
     } else { None };
     let active_driver = args.jump_vendor.or(args.execute);
-    if args.enter_config || args.enable {
+    if args.enter_config {
         ensure!(active_driver.is_some_and(|driver| driver.vendor().supports_mode_transitions()),
             "vendor has no verified mode transitions");
+        validate_transition_options(command_options)?;
+    }
+    if args.enable {
+        ensure!(active_driver.is_some_and(|driver| driver.vendor().supports_privileged_mode()),
+            "vendor has no verified privileged mode transition");
         validate_transition_options(command_options)?;
     }
     let pager_options = if args.pager {
@@ -343,25 +348,24 @@ async fn main() -> Result<()> {
         terminal: args.terminal, columns: args.columns, rows: args.rows,
     };
     config.validate()?; // before asking for any credential
-    let auth = match args.key {
-        Some(path) => AuthMethod::PrivateKey {
-            path,
-            passphrase: if args.key_passphrase {
-                Some(rpassword::prompt_password("SSH key passphrase: ")?)
-            } else {
-                None
+    let mut cli = if args.keyboard_interactive {
+        CliTransport::connect_keyboard_interactive(
+            config, rpassword::prompt_password("SSH password: ")?,
+        ).await?
+    } else {
+        let auth = match args.key {
+            Some(path) => AuthMethod::PrivateKey {
+                path,
+                passphrase: if args.key_passphrase {
+                    Some(rpassword::prompt_password("SSH key passphrase: ")?)
+                } else {
+                    None
+                },
             },
-        },
-        None if args.keyboard_interactive => {
-            AuthMethod::KeyboardInteractive(
-                rpassword::prompt_password("SSH password: ")?
-            )
-        }
-        None => AuthMethod::Password(
-            rpassword::prompt_password("SSH password: ")?
-        ),
+            None => AuthMethod::Password(rpassword::prompt_password("SSH password: ")?),
+        };
+        CliTransport::connect_with_auth(config, auth).await?
     };
-    let mut cli = CliTransport::connect_with_auth(config, auth).await?;
     eprintln!("SSH authenticated; PTY and shell accepted.");
 
     let run: Result<()> = async {
@@ -393,10 +397,7 @@ async fn main() -> Result<()> {
                 && session.prompt().kind()
                     != router_connect_rs::PromptKind::NetworkPrivileged
             {
-                let report = session.transition_mode(
-                    CliMode::Privileged,
-                    command_options,
-                ).await?;
+                let report = session.enter_privileged(command_options).await?;
 
                 print_transition(&report);
                 ensure!(report.confirmed(),

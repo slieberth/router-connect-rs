@@ -123,3 +123,23 @@ fn ios_command_error_recognition_does_not_confuse_normal_output_with_rejection()
         assert!(IosDriver.command_error(output).is_none(), "{output}");
     }
 }
+
+#[test]
+fn public_v1_enums_still_support_exhaustive_matches() {
+    use router_connect_rs::{AuthMethod, CliMode};
+    fn auth_kind(auth: AuthMethod) -> &'static str {
+        match auth {
+            AuthMethod::Password(_) => "password",
+            AuthMethod::PrivateKey { .. } => "key",
+        }
+    }
+    fn mode_kind(mode: CliMode) -> &'static str {
+        match mode {
+            CliMode::Operational => "operational",
+            CliMode::Configuration => "configuration",
+        }
+    }
+    assert_eq!(auth_kind(AuthMethod::Password("fixture".into())), "password");
+    assert_eq!(mode_kind(CliMode::Operational), "operational");
+    assert_eq!(mode_kind(CliMode::Configuration), "configuration");
+}

@@ -29,8 +29,6 @@ impl VendorDriver for EosDriver {
         use crate::CliMode;
 
         let (command, host, suffix) = match (current.kind(), target) {
-            (PromptKind::NetworkUser, CliMode::Privileged) =>
-                ("enable", current.text().strip_suffix('>'), "#"),
             (PromptKind::NetworkPrivileged, CliMode::Configuration) =>
                 ("configure terminal", current.text().strip_suffix('#'), "(config)#"),
             (PromptKind::NetworkConfiguration, CliMode::Operational) =>
@@ -38,20 +36,14 @@ impl VendorDriver for EosDriver {
             _ => anyhow::bail!("unsupported or already active EOS CLI mode"),
         };
 
-        let host = host
-            .filter(|host| super::identifier(host))
-            .ok_or_else(|| anyhow::anyhow!("invalid EOS prompt identity"))?;
+        eos_transition_plan(command, host, suffix)
+    }
 
-        let expected = crate::Prompt::candidate(
-            &format!("{host}{suffix}"),
-            &NetworkCliPrompt,
-        )
-        .ok_or_else(|| anyhow::anyhow!("invalid EOS transition target"))?;
+    fn supports_privileged_mode(&self) -> bool { true }
 
-        Ok(crate::ModeTransitionPlan {
-            command: command.into(),
-            expected,
-        })
+    fn privileged_mode_transition(&self, current: &crate::Prompt) -> Result<crate::ModeTransitionPlan> {
+        anyhow::ensure!(current.kind() == PromptKind::NetworkUser, "EOS enable requires user EXEC mode");
+        eos_transition_plan("enable", current.text().strip_suffix('>'), "#")
     }
 
     fn command_error(&self, output: &str) -> Option<String> {
@@ -59,6 +51,23 @@ impl VendorDriver for EosDriver {
             "% invalid input",
         ])
     }
+}
+
+fn eos_transition_plan(command: &str, host: Option<&str>, suffix: &str) -> Result<crate::ModeTransitionPlan> {
+    let host = host
+        .filter(|host| super::identifier(host))
+        .ok_or_else(|| anyhow::anyhow!("invalid EOS prompt identity"))?;
+
+    let expected = crate::Prompt::candidate(
+        &format!("{host}{suffix}"),
+        &NetworkCliPrompt,
+    )
+    .ok_or_else(|| anyhow::anyhow!("invalid EOS transition target"))?;
+
+    Ok(crate::ModeTransitionPlan {
+        command: command.into(),
+        expected,
+    })
 }
 
 #[cfg(test)]
@@ -72,9 +81,13 @@ mod eos_live_contract_tests {
 
         assert!(driver.supports_mode_transitions());
 
+        assert!(driver.supports_privileged_mode());
+        let user = Prompt::candidate("c1r1>", &NetworkCliPrompt).unwrap();
+        let enable = driver.privileged_mode_transition(&user).unwrap();
+        assert_eq!(enable.command, "enable");
+        assert_eq!(enable.expected.text(), "c1r1#");
+
         for (start, target, command, expected) in [
-            ("c1r1>", CliMode::Privileged,
-                "enable", "c1r1#"),
             ("c1r1#", CliMode::Configuration,
                 "configure terminal", "c1r1(config)#"),
             ("c1r1(config)#", CliMode::Operational,

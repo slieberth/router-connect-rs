@@ -1,5 +1,16 @@
 # Public API and release contract
 
+## Version 1.2 update
+
+The v1.0 scope below is historical where superseded by this update.
+`CliTransport::connect_keyboard_interactive` explicitly selects password-based
+keyboard-interactive SSH authentication; no implicit fallback or MFA response.
+`VendorSession::enter_privileged` explicitly selects a vendor-verified
+noninteractive privileged mode transition. EOS supports this path and global
+configuration-mode transitions. New VendorDriver hooks have default
+implementations; the existing AuthMethod and CliMode variants are unchanged.
+Existing session manager and registry authentication options remain unchanged.
+
 The 1.0.0 public API contract establishes the initial stable interface. The
 crate is prepared for manual publication on crates.io.
 The supported workflow is an application importing the library from crates.io,

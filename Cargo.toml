@@ -1,6 +1,6 @@
 [package]
 name = "router-connect-rs"
-version = "1.1.1"
+version = "1.2.0"
 edition = "2024"
 description = "A Netmiko-inspired alternative for Rust: asynchronous multi-vendor network CLI automation over SSH."
 repository = "https://github.com/slieberth/router-connect-rs"
