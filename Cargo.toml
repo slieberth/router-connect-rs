@@ -2,11 +2,11 @@
 name = "router-connect-rs"
 version = "1.1.1"
 edition = "2024"
-description = "Asynchronous multi-vendor network CLI automation"
+description = "A Netmiko-inspired alternative for Rust: asynchronous multi-vendor network CLI automation over SSH."
 repository = "https://github.com/slieberth/router-connect-rs"
 license = "MIT"
 readme = "README.md"
-keywords = ["network", "ssh", "automation", "cli", "router"]
+keywords = ["netmiko", "network", "ssh", "automation", "cli"]
 categories = ["network-programming", "asynchronous"]
 
 [dependencies]
